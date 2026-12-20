@@ -1,11 +1,10 @@
-use super::*;
-use error::{Error, Result};
+use crate::{Error, Result};
 use hyper::{
     header::CONTENT_TYPE,
     service::{make_service_fn, service_fn},
     Body, Request, Response, Server,
 };
-use log::{debug, warn};
+use log::{debug, error, info, warn};
 use prometheus::{register_counter_vec, register_histogram_vec};
 use prometheus::{CounterVec, HistogramVec};
 use prometheus::{Encoder, TextEncoder};
@@ -67,13 +66,13 @@ struct InternalMetrics {
 }
 
 impl Metrics {
-    pub fn run(addr: std::net::SocketAddr, servers: Vec<&String>) -> Metrics {
+    pub fn run(addr: std::net::SocketAddr, servers: Vec<&String>) -> Result<Metrics> {
         // Start Prom Metrics Endpoint
-        info!("Prometheus Server listening on http://{}", addr);
-        let serve_future = Server::bind(&addr).serve(make_service_fn(|_| async {
+        let serve_future = Server::try_bind(&addr)?.serve(make_service_fn(|_| async {
             Ok::<_, hyper::Error>(service_fn(Metrics::serve_req))
         }));
 
+        info!("Prometheus Server listening on http://{}", addr);
         tokio::spawn(async move {
             if let Err(e) = serve_future.await {
                 error!("prometheus serv threw error: {:?}", e)
@@ -167,11 +166,14 @@ impl Metrics {
                     Some(InternalMessage::DataFail(label)) => {
                         metrics.data_fail_counter.with_label_values(&[&label]).inc()
                     }
-                    None => warn!("Metrics receive channel returned None. Is closed?"),
+                    None => {
+                        warn!("Metrics receive channel closed");
+                        break;
+                    }
                 }
             }
         });
-        Metrics { sender }
+        Ok(Metrics { sender })
     }
 
     pub fn get_server_sender(&self, server: &str) -> Sender {

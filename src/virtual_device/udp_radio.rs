@@ -1,40 +1,49 @@
-use log::info;
+use super::IntermediateEvent;
+use crate::gateway::{Downlink, UplinkFrame, UplinkSender};
+use crate::settings::FrequencyPlan;
+use log::{debug, warn};
 use lorawan_device::{radio, Timings};
-use semtech_udp::client_runtime::{ClientTx, DownlinkRequest};
-use semtech_udp::{Bandwidth, CodingRate, DataRate, SpreadingFactor};
+use semtech_udp::{Bandwidth, CodingRate, DataRate, MacAddress, SpreadingFactor};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 pub use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 #[derive(Debug)]
-// I need some intermediate event because of Lifetimes
-// maybe there's a cleaner way of doing this
-pub enum IntermediateEvent {
-    RadioEvent(Box<DownlinkRequest>, u64),
-    NewSession,
-    Timeout(usize),
-    SendPacket(Vec<u8>, u8, bool),
-}
-
-#[derive(Debug)]
 pub enum Response {}
 
 #[derive(Debug)]
+pub enum Error {}
+
+/// Details of the most recent transmission, for status reporting
+#[derive(Debug, Clone)]
+pub struct TxInfo {
+    pub freq_mhz: f64,
+    pub datr: String,
+    /// DevAddr and FCnt, if the frame was a data uplink
+    pub dev_addr: Option<u32>,
+    pub fcnt: Option<u16>,
+}
+
+#[derive(Debug)]
 pub struct UdpRadio {
-    client_tx: ClientTx,
+    label: String,
+    uplink_tx: UplinkSender,
     lorawan_sender: mpsc::Sender<IntermediateEvent>,
     time: Instant,
-    settings: Settings,
+    freq_plan: FrequencyPlan,
     timeout_id: usize,
-    window_start: u32,
     rx_buffer: [u8; 512],
     pos: usize,
+    pub last_tx: Option<TxInfo>,
 }
 
 impl UdpRadio {
-    pub async fn new(
+    pub fn new(
+        label: String,
         time: Instant,
-        client_tx: ClientTx,
+        uplink_tx: UplinkSender,
+        freq_plan: FrequencyPlan,
     ) -> (
         UdpRadio,
         mpsc::Receiver<IntermediateEvent>,
@@ -43,40 +52,35 @@ impl UdpRadio {
         let (lorawan_sender, lorawan_receiver) = mpsc::channel(100);
         (
             UdpRadio {
+                label,
                 time,
-                settings: Settings::default(),
-                client_tx,
+                uplink_tx,
+                freq_plan,
                 timeout_id: 0,
                 lorawan_sender: lorawan_sender.clone(),
-                window_start: 0,
                 rx_buffer: [0; 512],
                 pos: 0,
+                last_tx: None,
             },
             lorawan_receiver,
             lorawan_sender,
         )
     }
 
-    pub async fn timer(&mut self, future_time: u32) {
+    /// Fire a timeout at `future_time` (ms since `time`). Only the most recent timer counts.
+    pub fn timer(&mut self, future_time: u32) {
         let timeout_id = rand::random::<usize>();
         self.timeout_id = timeout_id;
-        // units are in millis here because
-        // the lorawan device stack operates in millis
+        // units are in millis here because the lorawan device stack operates in millis
         let elapsed = self.time.elapsed().as_millis() as u32;
-        // only kick out the packet if its on time
-        if future_time > elapsed {
-            let delay = future_time - elapsed;
-            let sender = self.lorawan_sender.clone();
-
-            tokio::spawn(async move {
-                sleep(Duration::from_millis(delay as u64)).await;
-                sender
-                    .send(IntermediateEvent::Timeout(timeout_id))
-                    .await
-                    .unwrap()
-            });
-            self.window_start = delay;
-        }
+        // wrap-safe; if we are already late, fire immediately rather than never
+        let delay = (future_time.wrapping_sub(elapsed) as i32).max(0) as u64;
+        let sender = self.lorawan_sender.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(delay)).await;
+            // the device may have been removed in the meantime
+            let _ = sender.send(IntermediateEvent::Timeout(timeout_id)).await;
+        });
     }
 
     pub fn most_recent_timeout(&mut self, timeout_id: usize) -> bool {
@@ -89,7 +93,7 @@ use lorawan_device::radio::{Event as LoraEvent, Response as LoraResponse, RxQual
 impl radio::PhyRxTx for UdpRadio {
     type PhyError = Error;
     type PhyResponse = Response;
-    type PhyEvent = Box<DownlinkRequest>;
+    type PhyEvent = Arc<Downlink>;
 
     fn get_mut_radio(&mut self) -> &mut Self {
         self
@@ -106,18 +110,29 @@ impl radio::PhyRxTx for UdpRadio {
         use semtech_udp::push_data::*;
         match event {
             radio::Event::TxRequest(tx_config, buffer) => {
-                let size = buffer.len() as u64;
                 let tmst = self.time.elapsed().as_micros() as u32;
-                let settings = Settings::from(tx_config);
-                let mut data = Vec::new();
-                let datr = settings.get_datr();
-                let freq = settings.get_freq();
-                info!("Transmit @ {tmst} on {freq} Hz {datr:?}");
-                data.extend_from_slice(buffer);
+                let rf = tx_config.rf;
+                let freq_hz = self.freq_plan.remap_uplink_frequency(rf.frequency);
+                let datr = get_datr(&rf);
+                let datr_str = datr.to_string();
+                let freq = freq_hz as f64 / 1_000_000.0;
+                debug!("Transmit @ {tmst} on {freq} MHz {datr_str}");
+
+                // MType 010 (unconfirmed) or 100 (confirmed) data up: DevAddr and FCnt
+                // are at fixed offsets in the (unencrypted) frame header
+                let is_data_up = buffer.len() >= 8 && matches!(buffer[0] >> 5, 0b010 | 0b100);
+                self.last_tx = Some(TxInfo {
+                    freq_mhz: freq,
+                    datr: datr_str,
+                    dev_addr: is_data_up
+                        .then(|| u32::from_le_bytes([buffer[1], buffer[2], buffer[3], buffer[4]])),
+                    fcnt: is_data_up.then(|| u16::from_le_bytes([buffer[6], buffer[7]])),
+                });
+
                 let rxpk = RxPkV1 {
                     chan: 0,
-                    codr: settings.get_codr(),
-                    data,
+                    codr: get_codr(&rf),
+                    data: buffer.to_vec(),
                     datr,
                     freq,
                     lsnr: 5.5,
@@ -125,18 +140,21 @@ impl radio::PhyRxTx for UdpRadio {
                     rfch: 0,
                     rssi: -112,
                     rssis: None,
-                    size,
+                    size: buffer.len() as u64,
                     stat: CRC::OK,
                     tmst,
                     time: None,
                 };
-                let packet = Packet::from_rxpk([0, 0, 0, 0, 0, 0, 0, 0].into(), RxPk::V1(rxpk));
-                let sender = self.client_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = sender.send(packet).await {
-                        panic!("UdpTx Queue Overflow! {}", e)
-                    }
-                });
+                // the gateway runtime fills in its own MAC
+                let packet = Packet::from_rxpk(MacAddress::from([0; 8]), RxPk::V1(rxpk));
+                let frame = UplinkFrame {
+                    device: self.label.clone(),
+                    tmst,
+                    packet,
+                };
+                if let Err(e) = self.uplink_tx.try_send(frame) {
+                    warn!("Unable to queue uplink to gateway: {e}");
+                }
 
                 // units are in millis here because
                 // the lorawan device stack operates in millis
@@ -144,17 +162,12 @@ impl radio::PhyRxTx for UdpRadio {
                     self.time.elapsed().as_millis() as u32
                 ))
             }
-            radio::Event::RxRequest(config) => {
-                self.settings.rfconfig = config;
-                Ok(radio::Response::Idle)
-            }
+            radio::Event::RxRequest(_config) => Ok(radio::Response::Idle),
             radio::Event::CancelRx => Ok(radio::Response::Idle),
-            radio::Event::PhyEvent(packet) => {
-                let data = packet.pull_resp.data.txpk.data.as_ref();
-                self.pos = data.len();
-                for (i, el) in data.iter().enumerate() {
-                    self.rx_buffer[i] = *el;
-                }
+            radio::Event::PhyEvent(downlink) => {
+                let len = downlink.data.len().min(self.rx_buffer.len());
+                self.rx_buffer[..len].copy_from_slice(&downlink.data[..len]);
+                self.pos = len;
                 Ok(LoraResponse::RxDone(RxQuality::new(-120, 5)))
             }
         }
@@ -170,64 +183,29 @@ impl Timings for UdpRadio {
     }
 }
 
-#[derive(Debug)]
-pub enum Error {}
-
-#[derive(Debug)]
-struct Settings {
-    rfconfig: radio::RfConfig,
+fn get_datr(rf: &radio::RfConfig) -> DataRate {
+    DataRate::new(
+        match rf.spreading_factor {
+            radio::SpreadingFactor::_7 => SpreadingFactor::SF7,
+            radio::SpreadingFactor::_8 => SpreadingFactor::SF8,
+            radio::SpreadingFactor::_9 => SpreadingFactor::SF9,
+            radio::SpreadingFactor::_10 => SpreadingFactor::SF10,
+            radio::SpreadingFactor::_11 => SpreadingFactor::SF11,
+            radio::SpreadingFactor::_12 => SpreadingFactor::SF12,
+        },
+        match rf.bandwidth {
+            radio::Bandwidth::_125KHz => Bandwidth::BW125,
+            radio::Bandwidth::_250KHz => Bandwidth::BW250,
+            radio::Bandwidth::_500KHz => Bandwidth::BW500,
+        },
+    )
 }
 
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings {
-            rfconfig: radio::RfConfig {
-                frequency: 903000000,
-                bandwidth: radio::Bandwidth::_125KHz,
-                spreading_factor: radio::SpreadingFactor::_7,
-                coding_rate: radio::CodingRate::_4_5,
-            },
-        }
-    }
-}
-
-impl From<radio::TxConfig> for Settings {
-    fn from(txconfig: radio::TxConfig) -> Settings {
-        Settings {
-            rfconfig: txconfig.rf,
-        }
-    }
-}
-
-impl Settings {
-    fn get_datr(&self) -> DataRate {
-        DataRate::new(
-            match self.rfconfig.spreading_factor {
-                radio::SpreadingFactor::_7 => SpreadingFactor::SF7,
-                radio::SpreadingFactor::_8 => SpreadingFactor::SF8,
-                radio::SpreadingFactor::_9 => SpreadingFactor::SF9,
-                radio::SpreadingFactor::_10 => SpreadingFactor::SF10,
-                radio::SpreadingFactor::_11 => SpreadingFactor::SF11,
-                radio::SpreadingFactor::_12 => SpreadingFactor::SF12,
-            },
-            match self.rfconfig.bandwidth {
-                radio::Bandwidth::_125KHz => Bandwidth::BW125,
-                radio::Bandwidth::_250KHz => Bandwidth::BW250,
-                radio::Bandwidth::_500KHz => Bandwidth::BW500,
-            },
-        )
-    }
-
-    fn get_codr(&self) -> CodingRate {
-        match self.rfconfig.coding_rate {
-            radio::CodingRate::_4_5 => CodingRate::_4_5,
-            radio::CodingRate::_4_6 => CodingRate::_4_6,
-            radio::CodingRate::_4_7 => CodingRate::_4_7,
-            radio::CodingRate::_4_8 => CodingRate::_4_8,
-        }
-    }
-
-    fn get_freq(&self) -> f64 {
-        self.rfconfig.frequency as f64 / 1_000_000.0
+fn get_codr(rf: &radio::RfConfig) -> CodingRate {
+    match rf.coding_rate {
+        radio::CodingRate::_4_5 => CodingRate::_4_5,
+        radio::CodingRate::_4_6 => CodingRate::_4_6,
+        radio::CodingRate::_4_7 => CodingRate::_4_7,
+        radio::CodingRate::_4_8 => CodingRate::_4_8,
     }
 }

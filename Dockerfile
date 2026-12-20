@@ -20,4 +20,6 @@ FROM alpine:latest
 COPY --from=cargo-build /tmp/virtual-lorawan-device/target/x86_64-unknown-linux-musl/release/virtual-lorawan-device /usr/local/bin/virtual-lorawan-device
 RUN mkdir /etc/virtual-lorawan-device
 COPY settings/default.toml /etc/virtual-lorawan-device/default.toml
+# web UI (set webui_server = "0.0.0.0" in your settings to reach it) and Prometheus metrics
+EXPOSE 8180 9898
 CMD ["virtual-lorawan-device", "--settings", "/etc/virtual-lorawan-device"]

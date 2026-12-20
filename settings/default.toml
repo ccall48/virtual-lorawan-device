@@ -1,7 +1,12 @@
 default_server = "prod"
-default_packet_forwarder = "default"
 metrics_server = "127.0.0.1"
 metrics_port = 9898
+# Web UI / JSON API for adding and removing gateways and devices at runtime.
+# It has no authentication: keep it on localhost unless the network is trusted
+# (use "0.0.0.0" inside Docker and publish the port).
+webui_enabled = true
+webui_server = "127.0.0.1"
+webui_port = 8180
 # if any explicit packet forwarders are defined in settings.toml,
 # this packet forwarder is pruned from the map
 [packet_forwarder.default]

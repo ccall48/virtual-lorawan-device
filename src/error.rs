@@ -1,28 +1,33 @@
-use crate::*;
 use thiserror::Error;
 
 pub type Result<T = ()> = std::result::Result<T, Error>;
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("udp_radio receive closed or overflowed")]
-    UdpRadioClosed(#[from] tokio::sync::mpsc::error::SendError<virtual_device::IntermediateEvent>),
     #[error("unable to parse socket address")]
     AddrParse(#[from] std::net::AddrParseError),
-    #[error("configuration file error")]
+    #[error("configuration file error: {0}")]
     Config(#[from] config::ConfigError),
-    #[error("invalid hex input")]
+    #[error("invalid hex input: {0}")]
     InvalidHex(#[from] hex::FromHexError),
-    #[error("io error")]
+    #[error("{field} must be {expected} bytes of hex, got {actual} bytes")]
+    InvalidHexLength {
+        field: String,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("io error: {0}")]
     IoError(#[from] std::io::Error),
     #[error("metrics channel error")]
     MetricsChannel,
-    #[error("semtech_udp client_runtime error")]
-    SemtechUdpClientRuntime(#[from] semtech_udp::client_runtime::Error),
-    #[error("invalid region string")]
+    #[error("invalid frequency plan {0:?}, expected e.g. US915, US915_2, AU915_1, EU868, AS923_1")]
     InvalidRegionString(String),
-    #[error("error sending downlink to upd_radio instance: {0}")]
-    SendingDownlinkToUdpRadio(mpsc::error::SendError<virtual_device::IntermediateEvent>),
-    #[error("receive channel from semtech_udp::client_runtime unexpectedly closed")]
-    RxChannelSemtechUdpClientRuntimeClosed,
+    #[error("{0}")]
+    InvalidSetting(String),
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("{0} already exists")]
+    AlreadyExists(String),
+    #[error("http server error: {0}")]
+    Hyper(#[from] hyper::Error),
 }
