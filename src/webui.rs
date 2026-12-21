@@ -68,6 +68,8 @@ struct AddDevice {
     datarate: Option<u8>,
     #[serde(default)]
     server: Option<String>,
+    #[serde(default)]
+    paused: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -124,6 +126,7 @@ impl AddDevice {
             confirmed: self.confirmed.unwrap_or(false),
             server: non_empty(self.server),
             packet_forwarder: non_empty(self.gateway),
+            paused: self.paused,
             credentials: Credentials {
                 dev_eui: non_empty(self.dev_eui).unwrap_or(random.dev_eui),
                 app_eui: non_empty(self.app_eui).unwrap_or(random.app_eui),
@@ -179,6 +182,13 @@ async fn route(manager: Arc<Manager>, req: Request<Body>) -> Response<Body> {
                     .send_uplink(&name, up.payload, up.fport, up.confirmed)
                     .await
                     .and_then(|_| ok()),
+                Err(e) => Err(e),
+            }
+        }
+        (&Method::POST, ["api", "devices", name, action @ ("pause" | "resume")]) => {
+            let (name, paused) = (name.to_string(), *action == "pause");
+            match body::<serde_json::Value>(req).await {
+                Ok(_) => manager.set_paused(&name, paused).await.and_then(|_| ok()),
                 Err(e) => Err(e),
             }
         }

@@ -94,11 +94,12 @@ Keep payloads within the maximum size for the datarate (e.g. 11 bytes at US915 D
 | `payload` | `random` | see above |
 | `fport` | random | FPort for periodic uplinks |
 | `confirmed` | `true` | send confirmed uplinks |
-| `secs_between_transmits` | `5` | seconds between periodic uplinks, `0` disables them |
-| `secs_between_join_transmits` | `5` | seconds before retrying a join that got no Join Accept |
+| `secs_between_transmits` | `5` | seconds between periodic uplinks, `0` disables them. The first uplink after a join is sent at a random point within this interval (at most 60 s), so devices that join together don't all uplink at the same moment |
+| `secs_between_join_transmits` | `5` | seconds before retrying a join that got no Join Accept, plus up to 20% random jitter |
 | `rejoin_frames` | `65535` | rejoin once FCnt passes this value |
 | `packet_forwarder` | `default` | which virtual gateway to use |
 | `server` | `default_server` | Prometheus label |
+| `paused` | `false` | start paused: the device sends nothing until it is resumed in the web UI |
 
 ### A more complicated configuration
 
@@ -169,10 +170,12 @@ The UI is built on a small JSON API (requests with a body must use `Content-Type
 | `GET` | `/api/config.toml` | |
 | `POST` | `/api/gateways` | `{"name": "gw2", "host": "127.0.0.1:1700", "mac": "optional 16 hex chars"}` |
 | `DELETE` | `/api/gateways/{name}` | also removes the gateway's devices |
-| `POST` | `/api/devices` | `{"name": "sensor1", "gateway": "gw2", "freq_plan": "AU915_2", "dev_eui": "...", "app_eui": "...", "app_key": "...", "payload": "lpp", "fport": 2, "confirmed": false, "secs_between_transmits": 60, "datarate": 2}` (all but `name` optional) |
+| `POST` | `/api/devices` | `{"name": "sensor1", "gateway": "gw2", "freq_plan": "AU915_2", "dev_eui": "...", "app_eui": "...", "app_key": "...", "payload": "lpp", "fport": 2, "confirmed": false, "secs_between_transmits": 60, "datarate": 2, "paused": false}` (all but `name` optional) |
 | `DELETE` | `/api/devices/{name}` | |
 | `POST` | `/api/devices/{name}/uplink` | `{"payload": "DEADBEEF", "fport": 10, "confirmed": true}` (all optional) |
 | `POST` | `/api/devices/{name}/rejoin` | `{}` |
+| `POST` | `/api/devices/{name}/pause` | `{}`: stop joining and sending; the session is kept |
+| `POST` | `/api/devices/{name}/resume` | `{}`: carry on (rejoins if it had not joined yet) |
 
 ```sh
 curl -X POST -H 'Content-Type: application/json' localhost:8180/api/devices/sensor1/uplink \

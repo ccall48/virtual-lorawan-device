@@ -18,6 +18,9 @@ mod udp_radio;
 
 const MAX_PENDING_UPLINKS: usize = 16;
 const LOG_LINES: usize = 40;
+/// The first periodic uplink of a session is sent at a random point within this many seconds
+/// (or the uplink interval, if shorter), so devices that join together don't uplink together.
+const MAX_UPLINK_STAGGER_SECS: u64 = 60;
 
 #[derive(Debug)]
 pub enum IntermediateEvent {
@@ -33,6 +36,10 @@ pub enum IntermediateEvent {
     Uplink(Uplink),
     /// Time for a periodic uplink; ignored if superseded by a newer session
     PeriodicUplink(u64),
+    /// Stop joining and sending uplinks
+    Pause,
+    /// Undo a pause: rejoin if there is no session, otherwise restart periodic uplinks
+    Resume,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +144,7 @@ pub struct VirtualDevice {
     periodic_generation: u64,
     /// headroom of the downlink currently being processed, for metrics
     time_remaining: Option<i64>,
+    paused: bool,
 }
 
 fn datarate(dr: u8) -> DR {
@@ -206,6 +214,7 @@ impl VirtualDevice {
             device.set_datarate(datarate(dr));
         }
         let status = SharedStatus::default();
+        let paused = config.paused;
 
         Ok((
             sender.clone(),
@@ -222,6 +231,7 @@ impl VirtualDevice {
                 join_generation: 0,
                 periodic_generation: 0,
                 time_remaining: None,
+                paused,
             },
         ))
     }
@@ -269,12 +279,17 @@ impl VirtualDevice {
     }
 
     pub async fn run(mut self) -> Result<()> {
-        // stagger the starts slightly
-        let random = rand::random::<u64>() % 1000;
+        // stagger the starts so that devices loaded together don't all join at once
+        let random = rand::random::<u64>() % 3000;
         sleep(Duration::from_millis(random)).await;
 
-        // Kickstart activity by trying to join
-        self.handle_event(IntermediateEvent::NewSession).await?;
+        if self.paused {
+            self.log("paused".into());
+            self.update_status();
+        } else {
+            // Kickstart activity by trying to join
+            self.handle_event(IntermediateEvent::NewSession).await?;
+        }
 
         while let Some(event) = self.receiver.recv().await {
             self.handle_event(event).await?;
@@ -285,6 +300,16 @@ impl VirtualDevice {
     async fn handle_event(&mut self, event: IntermediateEvent) -> Result<()> {
         self.time_remaining = None;
         let response = match event {
+            IntermediateEvent::Pause => {
+                self.pause();
+                None
+            }
+            IntermediateEvent::Resume => self.resume(),
+            IntermediateEvent::NewSession if self.paused => None,
+            IntermediateEvent::Uplink(_) if self.paused => {
+                self.log("device is paused, dropping uplink".into());
+                None
+            }
             IntermediateEvent::NewSession => Some(self.start_join()),
             IntermediateEvent::RetryJoin(generation) => (generation == self.join_generation)
                 .then(|| self.device.handle_event(LorawanEvent::NewSessionRequest)),
@@ -327,6 +352,56 @@ impl VirtualDevice {
         Ok(())
     }
 
+    fn pause(&mut self) {
+        if self.paused {
+            return;
+        }
+        self.paused = true;
+        // invalidate pending join retries and periodic uplink timers
+        self.join_generation += 1;
+        self.periodic_generation += 1;
+        self.pending.clear();
+        info!("{:8} paused", self.label);
+        self.log("paused".into());
+    }
+
+    fn resume(
+        &mut self,
+    ) -> Option<std::result::Result<LorawanResponse, lorawan_device::Error<udp_radio::Error>>> {
+        if !self.paused {
+            return None;
+        }
+        self.paused = false;
+        info!("{:8} resumed", self.label);
+        self.log("resumed".into());
+        if self.device.get_fcnt_up().is_some() {
+            self.status.lock().unwrap().state = "joined";
+            self.start_periodic_uplinks();
+            None
+        } else {
+            Some(self.start_join())
+        }
+    }
+
+    /// Start periodic uplinks, the first at a random offset so devices stay staggered
+    fn start_periodic_uplinks(&mut self) {
+        self.periodic_generation += 1;
+        let interval = self.config.secs_between_transmits;
+        if interval == 0 {
+            return;
+        }
+        let window_ms = interval.min(MAX_UPLINK_STAGGER_SECS) * 1000;
+        let delay = Duration::from_millis(rand::random::<u64>() % window_ms);
+        self.log(format!(
+            "first uplink in {:.1} s, then every {interval} s",
+            delay.as_secs_f32()
+        ));
+        self.schedule(
+            delay,
+            IntermediateEvent::PeriodicUplink(self.periodic_generation),
+        );
+    }
+
     fn start_join(
         &mut self,
     ) -> std::result::Result<LorawanResponse, lorawan_device::Error<udp_radio::Error>> {
@@ -338,7 +413,7 @@ impl VirtualDevice {
 
     /// Send the next queued uplink if the stack is idle
     async fn send_pending(&mut self) -> Result<()> {
-        if !self.device.ready_to_send_data() || self.pending.is_empty() {
+        if self.paused || !self.device.ready_to_send_data() || self.pending.is_empty() {
             return Ok(());
         }
         if let Some(fcnt_up) = self.device.get_fcnt_up() {
@@ -423,15 +498,10 @@ impl VirtualDevice {
                 }
                 self.status.lock().unwrap().joins += 1;
                 self.log("join success".into());
-                // start periodic uplinks for this session
-                self.periodic_generation += 1;
-                if self.config.secs_between_transmits > 0 {
-                    let uplink = self.periodic_uplink();
-                    self.queue(uplink);
-                    self.schedule(
-                        Duration::from_secs(self.config.secs_between_transmits),
-                        IntermediateEvent::PeriodicUplink(self.periodic_generation),
-                    );
+                // a join that was in flight when the device was paused still completes, but
+                // periodic uplinks only start once it is resumed
+                if !self.paused {
+                    self.start_periodic_uplinks();
                 }
             }
             LorawanResponse::ReadyToSend => {
@@ -489,11 +559,18 @@ impl VirtualDevice {
             LorawanResponse::NoJoinAccept => {
                 self.metrics_sender.send(metrics::Message::JoinFail).await?;
                 self.status.lock().unwrap().join_failures += 1;
-                let duration = Duration::from_secs(self.config.secs_between_join_transmits);
+                if self.paused {
+                    self.log("no join accept (paused, not retrying)".into());
+                    return Ok(());
+                }
+                // up to 20% jitter so devices that failed together don't retry in lockstep
+                let base_ms = self.config.secs_between_join_transmits * 1000;
+                let jitter_ms = rand::random::<u64>() % (base_ms / 5 + 1);
+                let duration = Duration::from_millis(base_ms + jitter_ms);
                 self.schedule(duration, IntermediateEvent::RetryJoin(self.join_generation));
                 self.log(format!(
-                    "no join accept, retrying in {} s",
-                    duration.as_secs()
+                    "no join accept, retrying in {:.1} s",
+                    duration.as_secs_f32()
                 ));
                 warn!(
                     "{:8} No Join Accept Received, sending again in: {} ms",
@@ -534,8 +611,12 @@ impl VirtualDevice {
         let mut status = self.status.lock().unwrap();
         status.fcnt_up = fcnt_up;
         status.pending_uplinks = self.pending.len();
-        if fcnt_up.is_some() {
+        if self.paused {
+            status.state = "paused";
+        } else if fcnt_up.is_some() {
             status.state = "joined";
+        }
+        if fcnt_up.is_some() {
             if let Some(dev_addr) = dev_addr {
                 status.dev_addr = Some(format!("{dev_addr:08X}"));
             }

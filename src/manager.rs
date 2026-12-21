@@ -21,6 +21,18 @@ struct DeviceHandle {
     task: JoinHandle<()>,
 }
 
+impl DeviceHandle {
+    fn ensure_running(&self, name: &str) -> Result {
+        if self.config.paused {
+            Err(Error::InvalidSetting(format!(
+                "device {name} is paused; resume it first"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Drop for DeviceHandle {
     fn drop(&mut self) {
         self.task.abort();
@@ -219,6 +231,7 @@ impl Manager {
             .devices
             .get(name)
             .ok_or_else(|| Error::NotFound(format!("device {name}")))?;
+        device.ensure_running(name)?;
         let mode = match payload.as_deref().map(str::trim) {
             Some(p) if !p.is_empty() => p.parse::<PayloadMode>()?,
             _ => device.config.payload.clone(),
@@ -250,11 +263,39 @@ impl Manager {
             .devices
             .get(name)
             .ok_or_else(|| Error::NotFound(format!("device {name}")))?;
+        device.ensure_running(name)?;
         device
             .sender
             .send(IntermediateEvent::NewSession)
             .await
             .map_err(|_| Error::InvalidSetting(format!("device {name} is not running")))
+    }
+
+    /// Pause or resume a device. A paused device sends nothing (no joins, no uplinks) but
+    /// keeps its session, so resuming continues where it left off.
+    pub async fn set_paused(&self, name: &str, paused: bool) -> Result {
+        let mut inner = self.inner.lock().await;
+        let device = inner
+            .devices
+            .get_mut(name)
+            .ok_or_else(|| Error::NotFound(format!("device {name}")))?;
+        let event = if paused {
+            IntermediateEvent::Pause
+        } else {
+            IntermediateEvent::Resume
+        };
+        device
+            .sender
+            .send(event)
+            .await
+            .map_err(|_| Error::InvalidSetting(format!("device {name} is not running")))?;
+        // kept in the config so that the export reflects it
+        device.config.paused = paused;
+        info!(
+            "{} device {name}",
+            if paused { "Paused" } else { "Resumed" }
+        );
+        Ok(())
     }
 
     pub async fn snapshot(&self) -> Snapshot {

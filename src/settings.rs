@@ -88,6 +88,9 @@ pub struct Device {
     pub server: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packet_forwarder: Option<String>,
+    /// Start paused: no joins or uplinks until resumed from the web UI
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     // keep tables last so that TOML serialization succeeds
     pub credentials: Credentials,
 }

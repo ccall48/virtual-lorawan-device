@@ -42,6 +42,7 @@
   .badge.ok { background: var(--ok-bg); color: var(--ok); }
   .badge.warn { background: var(--warn-bg); color: var(--warn); }
   .badge.bad { background: var(--bad-bg); color: var(--bad); }
+  .badge.off { background: var(--border); color: var(--muted); }
   button, .button { font: inherit; padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; text-decoration: none; display: inline-block; }
   button:hover, .button:hover { border-color: var(--accent); }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
@@ -126,6 +127,7 @@
       <label id="payload-hex-label" hidden>Hex payload<input name="payload_hex" class="mono" placeholder="01020304"></label>
       <label>FPort (blank = random)<input name="fport" type="number" min="1" max="223" style="width:9ch"></label>
       <label class="check"><input type="checkbox" name="confirmed"> Confirmed uplinks</label>
+      <label class="check"><input type="checkbox" name="paused"> Start paused</label>
       <button class="primary">Add device</button>
     </form>
   </section>
@@ -186,7 +188,7 @@ const clock = (unix) => new Date(unix * 1000).toLocaleTimeString();
 const short = (hex, n = 16) => hex && hex.length > n ? hex.slice(0, n) + "…" : hex;
 
 function stateBadge(s) {
-  const cls = s === "joined" ? "ok" : s === "joining" ? "warn" : "bad";
+  const cls = { joined: "ok", joining: "warn", starting: "warn", paused: "off" }[s] || "bad";
   return `<span class="badge ${cls}">${esc(s)}</span>`;
 }
 
@@ -231,8 +233,11 @@ function renderDevices() {
       <td>${s.uplinks} / ${s.downlinks}</td>
       <td>${upCell}</td><td>${downCell}</td>
       <td class="actions">
-        <button class="small" data-uplink="${esc(d.name)}">Send uplink</button>
-        <button class="small" data-rejoin="${esc(d.name)}">Rejoin</button>
+        <button class="small" data-uplink="${esc(d.name)}"${c.paused ? " disabled title=\"Resume the device first\"" : ""}>Send uplink</button>
+        <button class="small" data-rejoin="${esc(d.name)}"${c.paused ? " disabled title=\"Resume the device first\"" : ""}>Rejoin</button>
+        ${c.paused
+          ? `<button class="small" data-resume="${esc(d.name)}">Resume</button>`
+          : `<button class="small" data-pause="${esc(d.name)}" title="Stop joining and sending uplinks">Pause</button>`}
         <button class="small danger" data-remove-dev="${esc(d.name)}">Remove</button>
       </td></tr>`;
     if (!expanded.has(d.name)) return row;
@@ -325,6 +330,7 @@ $("#add-device").addEventListener("submit", (ev) => {
     payload: mode === "hex" ? f.get("payload_hex") : mode,
     fport: num("fport"),
     confirmed: f.get("confirmed") === "on",
+    paused: f.get("paused") === "on",
   };
   act(async () => {
     const res = await api("POST", "/api/devices", body);
@@ -357,6 +363,10 @@ $("#devices").addEventListener("click", (ev) => {
   if (t.dataset.removeDev) {
     if (confirm(`Remove device ${t.dataset.removeDev}?`))
       act(() => api("DELETE", `/api/devices/${encodeURIComponent(t.dataset.removeDev)}`), `Device ${t.dataset.removeDev} removed`);
+  } else if (t.dataset.pause) {
+    act(() => api("POST", `/api/devices/${encodeURIComponent(t.dataset.pause)}/pause`), `${t.dataset.pause} paused`);
+  } else if (t.dataset.resume) {
+    act(() => api("POST", `/api/devices/${encodeURIComponent(t.dataset.resume)}/resume`), `${t.dataset.resume} resumed`);
   } else if (t.dataset.rejoin) {
     act(() => api("POST", `/api/devices/${encodeURIComponent(t.dataset.rejoin)}/rejoin`), `${t.dataset.rejoin} rejoining`);
   } else if (t.dataset.uplink) {
