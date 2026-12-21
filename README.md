@@ -190,6 +190,13 @@ server left before each downlink had to be transmitted) are served on `metrics_s
 docker buildx build . -t virtual-lorawan-device:latest
 ```
 
+The image builds for the machine it is built on, x86_64 or arm64. To build an arm64 image for an ARM gateway
+(e.g. a Rockchip RK3566 Linxdot) on another machine and copy it across:
+```sh
+docker buildx build --platform linux/arm64 --load . -t virtual-lorawan-device:latest
+docker save virtual-lorawan-device:latest | gzip | ssh user@gateway 'gunzip | docker load'
+```
+
 ### Example docker compose
 In Docker, set `webui_server = "0.0.0.0"` (and `metrics_server` if you scrape metrics) in your settings so the
 published ports are reachable.
