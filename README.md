@@ -196,9 +196,10 @@ packet_forwarder = "main"
 extra_gateways = ["hotspot2"]
 ```
 
-An uplink-only gateway only sends uplinks and stats packets. It also reports a weaker signal than the other
-gateways, so the network server should send downlinks such as join accepts through a gateway that can deliver
-them. Every device needs at least one gateway that is not uplink-only.
+An uplink-only gateway only sends uplinks and stats packets. It never hears join requests, so join accepts
+always come back through a gateway that can deliver them. It also reports a weaker signal than the other
+gateways, so the network server should prefer those for other downlinks too. Every device needs at least one
+gateway that is not uplink-only.
 
 If a hotspot's downlinks were already taken over (because a virtual gateway asked for them earlier), restart
 `gateway-rs` on that hotspot once after switching the gateway to uplink-only.

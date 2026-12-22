@@ -60,6 +60,25 @@ fn signal(uplink_only: bool) -> (i32, f32) {
     (rssi, snr_tenths as f32 / 10.0)
 }
 
+/// Indices of the gateways that may hear a frame: all of them, except that join requests
+/// skip uplink-only gateways (unless every gateway is uplink-only)
+fn join_candidates(gateways: &[GatewayLink], is_join_request: bool) -> Vec<usize> {
+    let all = (0..gateways.len()).collect::<Vec<_>>();
+    if !is_join_request {
+        return all;
+    }
+    let downlink: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|i| !gateways[*i].uplink_only.load(Ordering::Relaxed))
+        .collect();
+    if downlink.is_empty() {
+        all
+    } else {
+        downlink
+    }
+}
+
 /// Pick which of `n` gateways hear an uplink: all of them, or a random 1..=max of them
 fn pick_gateways(n: usize, max: Option<u8>) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..n).collect();
@@ -183,8 +202,16 @@ impl radio::PhyRxTx for UdpRadio {
                 let freq = freq_hz as f64 / 1_000_000.0;
                 debug!("Transmit @ {tmst} on {freq} MHz {datr_str}");
 
+                // Join requests only go to gateways that take downlinks, so the join accept
+                // can't be sent through an uplink-only gateway (e.g. another Helium hotspot,
+                // whose real radio would transmit it into thin air)
+                let is_join_request = buffer.first().is_some_and(|b| b >> 5 == 0b000);
+                let candidates = join_candidates(&self.gateways, is_join_request);
                 let mut heard_by = Vec::new();
-                for i in pick_gateways(self.gateways.len(), self.max_gateways) {
+                for i in pick_gateways(candidates.len(), self.max_gateways)
+                    .into_iter()
+                    .map(|i| candidates[i])
+                {
                     // each gateway hears the device at its own signal strength, so the
                     // network server can pick the best one for the downlink
                     let gateway = &self.gateways[i];
@@ -314,6 +341,22 @@ mod tests {
         assert!(sizes[0] == 0 && sizes[1] > 0 && sizes[2] > 0);
         // max larger than the number of gateways
         assert!((1..=2).contains(&pick_gateways(2, Some(5)).len()));
+    }
+
+    #[test]
+    fn join_requests_skip_uplink_only_gateways() {
+        use super::{join_candidates, GatewayLink};
+        use std::sync::{atomic::AtomicBool, Arc};
+        let link = |name: &str, uplink_only: bool| GatewayLink {
+            name: name.into(),
+            sender: tokio::sync::mpsc::channel(1).0,
+            uplink_only: Arc::new(AtomicBool::new(uplink_only)),
+        };
+        let gws = vec![link("a", true), link("b", false), link("c", true)];
+        assert_eq!(join_candidates(&gws, false), vec![0, 1, 2]);
+        assert_eq!(join_candidates(&gws, true), vec![1]);
+        let only_uplink = vec![link("a", true)];
+        assert_eq!(join_candidates(&only_uplink, true), vec![0]);
     }
 
     #[test]
