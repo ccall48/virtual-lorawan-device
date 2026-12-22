@@ -10,7 +10,7 @@ use hyper::{
     Body, Method, Request, Response, Server, StatusCode,
 };
 use log::{error, info};
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
 const INDEX_HTML: &str = include_str!("webui/index.html");
@@ -46,8 +46,16 @@ struct AddGateway {
 #[derive(Deserialize)]
 struct AddDevice {
     name: String,
+    /// The main gateway
     #[serde(default)]
     gateway: Option<String>,
+    /// Every gateway that hears the device, main gateway first (overrides `gateway`)
+    #[serde(default)]
+    gateways: Option<Vec<String>>,
+    #[serde(default)]
+    max_gateways: Option<u8>,
+    #[serde(default)]
+    confirmed_every: Option<u32>,
     #[serde(default)]
     freq_plan: Option<String>,
     #[serde(default)]
@@ -70,6 +78,105 @@ struct AddDevice {
     server: Option<String>,
     #[serde(default)]
     paused: bool,
+}
+
+/// Changes to a device. Fields that are left out keep their current value; `null` clears
+/// the optional ones (`datarate`, `fport`, `confirmed_every`, `max_gateways`).
+#[derive(Deserialize)]
+struct EditDevice {
+    #[serde(default)]
+    gateways: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    max_gateways: Option<Option<u8>>,
+    #[serde(default)]
+    freq_plan: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    datarate: Option<Option<u8>>,
+    #[serde(default)]
+    dev_eui: Option<String>,
+    #[serde(default)]
+    app_eui: Option<String>,
+    #[serde(default)]
+    app_key: Option<String>,
+    #[serde(default)]
+    secs_between_transmits: Option<u64>,
+    #[serde(default)]
+    secs_between_join_transmits: Option<u64>,
+    #[serde(default)]
+    payload: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    fport: Option<Option<u8>>,
+    #[serde(default)]
+    confirmed: Option<bool>,
+    #[serde(default, deserialize_with = "nullable")]
+    confirmed_every: Option<Option<u32>>,
+}
+
+/// Tell a field that is `null` (Some(None)) apart from one that is missing (None)
+fn nullable<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// Split a gateway list into the main gateway and the rest
+fn split_gateways(gateways: Vec<String>) -> Result<(Option<String>, Vec<String>)> {
+    let mut gateways = gateways
+        .into_iter()
+        .map(|gw| gw.trim().to_lowercase())
+        .filter(|gw| !gw.is_empty());
+    let main = gateways.next();
+    if main.is_none() {
+        return Err(Error::InvalidSetting(
+            "a device needs at least one gateway".into(),
+        ));
+    }
+    Ok((main, gateways.collect()))
+}
+
+impl EditDevice {
+    fn apply(self, device: &mut settings::Device) -> Result {
+        if let Some(gateways) = self.gateways {
+            (device.packet_forwarder, device.extra_gateways) = split_gateways(gateways)?;
+        }
+        if let Some(max) = self.max_gateways {
+            device.max_gateways = max;
+        }
+        if let Some(plan) = non_empty(self.freq_plan) {
+            device.freq_plan = plan.parse()?;
+        }
+        if let Some(dr) = self.datarate {
+            device.datarate = dr;
+        }
+        if let Some(dev_eui) = non_empty(self.dev_eui) {
+            device.credentials.dev_eui = dev_eui;
+        }
+        if let Some(app_eui) = non_empty(self.app_eui) {
+            device.credentials.app_eui = app_eui;
+        }
+        if let Some(app_key) = non_empty(self.app_key) {
+            device.credentials.app_key = app_key;
+        }
+        if let Some(secs) = self.secs_between_transmits {
+            device.secs_between_transmits = secs;
+        }
+        if let Some(secs) = self.secs_between_join_transmits {
+            device.secs_between_join_transmits = secs.max(1);
+        }
+        if let Some(payload) = self.payload {
+            device.payload = payload.parse()?;
+        }
+        if let Some(fport) = self.fport {
+            device.fport = fport;
+        }
+        if let Some(confirmed) = self.confirmed {
+            device.confirmed = confirmed;
+        }
+        if let Some(every) = self.confirmed_every {
+            device.confirmed_every = every;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -115,6 +222,10 @@ impl AddDevice {
             Some(p) => p.parse()?,
             None => PayloadMode::default(),
         };
+        let (packet_forwarder, extra_gateways) = match self.gateways {
+            Some(gateways) => split_gateways(gateways)?,
+            None => (non_empty(self.gateway), Vec::new()),
+        };
         let device = settings::Device {
             rejoin_frames: 0xFFFF,
             secs_between_transmits: self.secs_between_transmits.unwrap_or(60),
@@ -124,8 +235,11 @@ impl AddDevice {
             payload,
             fport: self.fport,
             confirmed: self.confirmed.unwrap_or(false),
+            confirmed_every: self.confirmed_every,
             server: non_empty(self.server),
-            packet_forwarder: non_empty(self.gateway),
+            packet_forwarder,
+            extra_gateways,
+            max_gateways: self.max_gateways,
             paused: self.paused,
             credentials: Credentials {
                 dev_eui: non_empty(self.dev_eui).unwrap_or(random.dev_eui),
@@ -172,6 +286,16 @@ async fn route(manager: Arc<Manager>, req: Request<Body>) -> Response<Body> {
             },
             Err(e) => Err(e),
         },
+        (&Method::PUT, ["api", "devices", name]) => {
+            let name = name.to_string();
+            match body::<EditDevice>(req).await {
+                Ok(edit) => manager
+                    .update_device(&name, |device| edit.apply(device))
+                    .await
+                    .and_then(|restarted| json(&serde_json::json!({ "restarted": restarted }))),
+                Err(e) => Err(e),
+            }
+        }
         (&Method::DELETE, ["api", "devices", name]) => {
             manager.remove_device(name).await.and_then(|_| ok())
         }

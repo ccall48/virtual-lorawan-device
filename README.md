@@ -48,14 +48,29 @@ Each device has a `freq_plan` (default `US915`). Supported plans:
 | Plan | Notes |
 |---|---|
 | `US915`, `AU915` | all 64 + 8 uplink channels |
-| `US915_1` … `US915_8`, `AU915_1` … `AU915_8` | restricted to one sub-band of 8 channels (plus its 500 kHz channel), e.g. `AU915_2` for The Things Network / Helium in Australia, `US915_2` for most US networks |
+| `US915_0` … `US915_7`, `AU915_0` … `AU915_7` | restricted to one sub-band of 8 channels (plus its 500 kHz channel) |
 | `EU868`, `EU433`, `IN865`, `AS923_1` … `AS923_4` | dynamic channel plans |
 
-Plan names are case-insensitive (`au915_1` works too). The older `region` key is still accepted as an alias.
+Sub-bands are numbered from 0, as in ChirpStack, so `_0` is the first sub-band (channels 0-7) and `_1` the
+second (channels 8-15):
+
+| Plan | Sub-band | Channels | 125 kHz uplinks |
+|---|---|---|---|
+| `AU915_0` | 1 | 0-7 | 915.2 – 916.6 MHz |
+| `AU915_1` | 2 | 8-15 | 916.8 – 918.2 MHz (TTN / Helium in Australia) |
+| `US915_0` | 1 | 0-7 | 902.3 – 903.7 MHz |
+| `US915_1` | 2 | 8-15 | 903.9 – 905.3 MHz (most US networks) |
+
+If you prefer counting from 1, `AU915_SB1` … `AU915_SB8` and `US915_SB1` … `US915_SB8` mean the same as
+`_0` … `_7`. Plan names are case-insensitive (`au915_1` works too). The older `region` key is still accepted
+as an alias.
+
+> **Note:** earlier versions counted sub-bands from 1, so `AU915_1` used to mean 915.2 – 916.6 MHz. If you
+> used `_N` names before, change them to `_(N-1)` (or `_SBN`).
 
 ```toml
 [device.one]
-freq_plan = "AU915_2"
+freq_plan = "AU915_1"
 [device.one.credentials]
 dev_eui = "3ED43BEF1857EF4B"
 app_eui = "35BEED137AC3344B"
@@ -71,6 +86,7 @@ By default each device sends 4 random bytes on a random FPort every 5 seconds. T
 payload = "lpp"            # fake sensor readings, see below
 fport = 2                  # 1..=223, random if not set
 confirmed = false          # confirmed uplinks (default true)
+confirmed_every = 10       # ...but confirm every 10th uplink
 secs_between_transmits = 60 # 0 = only send uplinks requested from the web UI / API
 datarate = 3               # uplink datarate (DR0 by default)
 ```
@@ -94,10 +110,13 @@ Keep payloads within the maximum size for the datarate (e.g. 11 bytes at US915 D
 | `payload` | `random` | see above |
 | `fport` | random | FPort for periodic uplinks |
 | `confirmed` | `true` | send confirmed uplinks |
+| `confirmed_every` | off | when `confirmed` is false, make every Nth periodic uplink confirmed (like devices such as SenseCAP that check their link now and then) |
 | `secs_between_transmits` | `5` | seconds between periodic uplinks, `0` disables them. The first uplink after a join is sent at a random point within this interval (at most 60 s), so devices that join together don't all uplink at the same moment |
 | `secs_between_join_transmits` | `5` | seconds before retrying a join that got no Join Accept, plus up to 20% random jitter |
 | `rejoin_frames` | `65535` | rejoin once FCnt passes this value |
-| `packet_forwarder` | `default` | which virtual gateway to use |
+| `packet_forwarder` | `default` | the device's main virtual gateway |
+| `extra_gateways` | none | more gateways that also hear the device, e.g. `["gw2", "gw3"]` |
+| `max_gateways` | all | each uplink is heard by a random 1 to N of the device's gateways |
 | `server` | `default_server` | Prometheus label |
 | `paused` | `false` | start paused: the device sends nothing until it is resumed in the web UI |
 
@@ -137,6 +156,22 @@ we've given them different `server` labels. This will put their data reported to
 labels.
 The transmit time of device `one` is also set to 120 seconds.
 
+### Several gateways hearing one device
+
+A device can be heard by more than one gateway, as when several real gateways relay the same packet. Each
+gateway reports the uplink with its own RSSI and SNR, so the network server de-duplicates them and picks one
+gateway for the downlink:
+
+```toml
+[device.one]
+packet_forwarder = "pf_one"
+extra_gateways = ["pf_two", "pf_three"]
+max_gateways = 2   # optional: each uplink is heard by a random 1 or 2 of the three
+```
+
+The `default` packet forwarder from `default.toml` is dropped when other packet forwarders are defined, unless
+a device uses it.
+
 ## Web UI
 
 A web UI is served on [http://127.0.0.1:8180](http://127.0.0.1:8180) by default. From it you can:
@@ -144,9 +179,14 @@ A web UI is served on [http://127.0.0.1:8180](http://127.0.0.1:8180) by default.
 * add and remove virtual gateways (packet forwarders) and see whether their network server is answering
 * add devices with a frequency plan, datarate, payload and interval (credentials are generated if left blank:
   copy them into your network server), and remove them
+* pause and resume devices, and edit a paused device's settings. Interval, payload, FPort, datarate and
+  confirmation changes apply straight away; a new frequency plan, keys or gateways restart the device, which
+  joins again when resumed
 * queue an uplink with any payload (hex, `lpp` or `random`), FPort and confirmed flag
+* see which gateways heard each uplink, and at what signal strength
 * watch each device's state, DevAddr, frame counters, last uplink/downlink (decrypted) and a log of events
 * export the running configuration in `settings.toml` format
+* switch between dark (the default) and light mode
 
 Changes made in the UI are not persisted: use **Export settings.toml** to keep them.
 
@@ -169,8 +209,9 @@ The UI is built on a small JSON API (requests with a body must use `Content-Type
 | `GET` | `/api/state` | |
 | `GET` | `/api/config.toml` | |
 | `POST` | `/api/gateways` | `{"name": "gw2", "host": "127.0.0.1:1700", "mac": "optional 16 hex chars"}` |
-| `DELETE` | `/api/gateways/{name}` | also removes the gateway's devices |
-| `POST` | `/api/devices` | `{"name": "sensor1", "gateway": "gw2", "freq_plan": "AU915_2", "dev_eui": "...", "app_eui": "...", "app_key": "...", "payload": "lpp", "fport": 2, "confirmed": false, "secs_between_transmits": 60, "datarate": 2, "paused": false}` (all but `name` optional) |
+| `DELETE` | `/api/gateways/{name}` | also removes the devices whose main gateway it is |
+| `POST` | `/api/devices` | `{"name": "sensor1", "gateways": ["gw2", "gw3"], "max_gateways": 1, "freq_plan": "AU915_1", "dev_eui": "...", "app_eui": "...", "app_key": "...", "payload": "lpp", "fport": 2, "confirmed": false, "confirmed_every": 10, "secs_between_transmits": 60, "datarate": 2, "paused": false}` (all but `name` optional; the first gateway is the main one) |
+| `PUT` | `/api/devices/{name}` | same fields as adding, except `name` and `paused`; only for paused devices. Fields left out are unchanged, `null` clears `datarate`, `fport`, `confirmed_every` or `max_gateways`. Returns `{"restarted": true}` if the device will rejoin |
 | `DELETE` | `/api/devices/{name}` | |
 | `POST` | `/api/devices/{name}/uplink` | `{"payload": "DEADBEEF", "fport": 10, "confirmed": true}` (all optional) |
 | `POST` | `/api/devices/{name}/rejoin` | `{}` |

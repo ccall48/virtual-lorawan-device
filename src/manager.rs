@@ -15,7 +15,6 @@ pub const DEFAULT_GATEWAY: &str = "default";
 
 struct DeviceHandle {
     config: settings::Device,
-    gateway: String,
     sender: mpsc::Sender<IntermediateEvent>,
     status: SharedStatus,
     task: JoinHandle<()>,
@@ -31,6 +30,19 @@ impl DeviceHandle {
             Ok(())
         }
     }
+
+    /// The device's main gateway
+    fn gateway(&self) -> &str {
+        self.config.packet_forwarder.as_deref().unwrap_or_default()
+    }
+
+    /// Every gateway that can hear the device
+    fn gateways(&self) -> impl Iterator<Item = &String> {
+        self.config
+            .packet_forwarder
+            .iter()
+            .chain(&self.config.extra_gateways)
+    }
 }
 
 impl Drop for DeviceHandle {
@@ -43,6 +55,100 @@ impl Drop for DeviceHandle {
 struct Inner {
     gateways: BTreeMap<String, GatewayHandle>,
     devices: BTreeMap<String, DeviceHandle>,
+}
+
+impl Inner {
+    /// Fill in the main gateway if the device doesn't name one, and check the config
+    fn resolve(&self, name: &str, config: &mut settings::Device) -> Result {
+        if config.packet_forwarder.is_none() {
+            let gateway = if self.gateways.contains_key(DEFAULT_GATEWAY) {
+                DEFAULT_GATEWAY.to_string()
+            } else if self.gateways.len() == 1 {
+                self.gateways.keys().next().unwrap().clone()
+            } else {
+                return Err(Error::InvalidSetting(format!(
+                    "device {name} must name its packet_forwarder (gateway)"
+                )));
+            };
+            config.extra_gateways.retain(|gw| *gw != gateway);
+            config.packet_forwarder = Some(gateway);
+        }
+        config.validate()?;
+        for gateway in config.packet_forwarder.iter().chain(&config.extra_gateways) {
+            if !self.gateways.contains_key(gateway) {
+                return Err(Error::NotFound(format!("gateway {gateway}")));
+            }
+        }
+        let dev_eui = config.credentials.deveui_cloned_into_buf()?;
+        if let Some((other, _)) = self.devices.iter().find(|(other, d)| {
+            other.as_str() != name
+                && d.config.credentials.deveui_cloned_into_buf().ok() == Some(dev_eui)
+        }) {
+            return Err(Error::AlreadyExists(format!(
+                "DevEUI {} (used by {other})",
+                config.credentials.dev_eui
+            )));
+        }
+        Ok(())
+    }
+
+    /// Start a device whose config has been resolved
+    fn spawn_device(
+        &self,
+        name: &str,
+        config: settings::Device,
+        status: SharedStatus,
+        instant: Instant,
+        metrics: &Metrics,
+        default_server: &str,
+    ) -> Result<DeviceHandle> {
+        let gateways: Vec<_> = config
+            .packet_forwarder
+            .iter()
+            .chain(&config.extra_gateways)
+            .map(|gw| (gw.clone(), self.gateways[gw].uplink_tx.clone()))
+            .collect();
+        let metrics_sender =
+            metrics.get_server_sender(config.server.as_deref().unwrap_or(default_server));
+        let (sender, status, device) = VirtualDevice::new(
+            name.to_string(),
+            instant,
+            gateways,
+            config.clone(),
+            metrics_sender,
+            status,
+        )?;
+        for gateway in config.packet_forwarder.iter().chain(&config.extra_gateways) {
+            self.gateways[gateway]
+                .devices
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), sender.clone());
+        }
+        let label = name.to_string();
+        let task = tokio::spawn(async move {
+            if let Err(e) = device.run().await {
+                error!("{label} device threw error: {e:?}")
+            }
+        });
+        Ok(DeviceHandle {
+            config,
+            sender,
+            status,
+            task,
+        })
+    }
+
+    /// Stop a device and forget it
+    fn remove_device(&mut self, name: &str) -> Option<DeviceHandle> {
+        let device = self.devices.remove(name)?;
+        for gateway in device.gateways() {
+            if let Some(gateway) = self.gateways.get(gateway) {
+                gateway.devices.lock().unwrap().remove(name);
+            }
+        }
+        Some(device)
+    }
 }
 
 pub struct Manager {
@@ -112,7 +218,8 @@ impl Manager {
         Ok(())
     }
 
-    /// Remove a gateway and every device attached to it. Returns the removed devices.
+    /// Remove a gateway. Devices whose main gateway it was are removed too (and returned);
+    /// devices that only had it as an extra gateway stop using it.
     pub async fn remove_gateway(&self, name: &str) -> Result<Vec<String>> {
         let mut inner = self.inner.lock().await;
         if inner.gateways.remove(name).is_none() {
@@ -121,98 +228,124 @@ impl Manager {
         let orphaned: Vec<String> = inner
             .devices
             .iter()
-            .filter(|(_, d)| d.gateway == name)
+            .filter(|(_, d)| d.gateway() == name)
             .map(|(n, _)| n.clone())
             .collect();
         for device in &orphaned {
-            inner.devices.remove(device);
+            inner.remove_device(device);
+        }
+        // the devices' radios drop the closed channel on their next uplink
+        for device in inner.devices.values_mut() {
+            device.config.extra_gateways.retain(|gw| gw != name);
         }
         info!("Removed gateway {name} and devices {orphaned:?}");
         Ok(orphaned)
     }
 
     pub async fn add_device(&self, name: String, mut config: settings::Device) -> Result {
-        config.validate()?;
         let mut inner = self.inner.lock().await;
         if inner.devices.contains_key(&name) {
             return Err(Error::AlreadyExists(format!("device {name}")));
         }
-        let dev_eui = config.credentials.deveui_cloned_into_buf()?;
-        if let Some((other, _)) = inner
+        inner.resolve(&name, &mut config)?;
+        let handle = inner.spawn_device(
+            &name,
+            config,
+            SharedStatus::default(),
+            self.instant,
+            &self.metrics,
+            &self.default_server,
+        )?;
+        info!(
+            "Added device {name} ({}) on gateway(s) {}",
+            handle.config.freq_plan,
+            handle.gateways().cloned().collect::<Vec<_>>().join(", ")
+        );
+        inner.devices.insert(name, handle);
+        Ok(())
+    }
+
+    /// Change a paused device's settings. Settings that don't affect the session are applied
+    /// in place; a new frequency plan, credentials or gateways restart the device, which
+    /// then joins again when resumed. Returns whether the device was restarted.
+    pub async fn update_device(
+        &self,
+        name: &str,
+        edit: impl FnOnce(&mut settings::Device) -> Result,
+    ) -> Result<bool> {
+        let mut inner = self.inner.lock().await;
+        let device = inner
             .devices
-            .iter()
-            .find(|(_, d)| d.config.credentials.deveui_cloned_into_buf().ok() == Some(dev_eui))
-        {
-            return Err(Error::AlreadyExists(format!(
-                "DevEUI {} (used by {other})",
-                config.credentials.dev_eui
+            .get(name)
+            .ok_or_else(|| Error::NotFound(format!("device {name}")))?;
+        if !device.config.paused {
+            return Err(Error::InvalidSetting(format!(
+                "pause device {name} before editing it"
             )));
         }
+        let old = device.config.clone();
+        let mut config = old.clone();
+        edit(&mut config)?;
+        config.paused = true;
+        inner.resolve(name, &mut config)?;
 
-        let gateway_name = match &config.packet_forwarder {
-            Some(gw) => gw.clone(),
-            None if inner.gateways.contains_key(DEFAULT_GATEWAY) => DEFAULT_GATEWAY.to_string(),
-            None if inner.gateways.len() == 1 => inner.gateways.keys().next().unwrap().clone(),
-            None => {
-                return Err(Error::InvalidSetting(format!(
-                    "device {name} must name its packet_forwarder (gateway)"
-                )))
-            }
-        };
-        let gateway = inner
-            .gateways
-            .get(&gateway_name)
-            .ok_or_else(|| Error::NotFound(format!("gateway {gateway_name}")))?;
-        config.packet_forwarder = Some(gateway_name.clone());
+        let restart = config.freq_plan != old.freq_plan
+            || !same_credentials(&config.credentials, &old.credentials)
+            || config.packet_forwarder != old.packet_forwarder
+            || config.extra_gateways != old.extra_gateways
+            || config.server != old.server;
+        if !restart {
+            let device = inner.devices.get_mut(name).expect("checked above");
+            device
+                .sender
+                .send(IntermediateEvent::Configure(Box::new(config.clone())))
+                .await
+                .map_err(|_| Error::InvalidSetting(format!("device {name} is not running")))?;
+            device.config = config;
+            info!("Updated device {name}");
+            return Ok(false);
+        }
 
-        let metrics_sender = self
-            .metrics
-            .get_server_sender(config.server.as_deref().unwrap_or(&self.default_server));
-        let (sender, status, device) = VirtualDevice::new(
-            name.clone(),
-            self.instant,
-            gateway.uplink_tx.clone(),
-            config.clone(),
-            metrics_sender,
-        )?;
-        gateway
-            .devices
-            .lock()
-            .unwrap()
-            .insert(name.clone(), sender.clone());
-
-        let label = name.clone();
-        let task = tokio::spawn(async move {
-            if let Err(e) = device.run().await {
-                error!("{label} device threw error: {e:?}")
-            }
-        });
-        info!(
-            "Added device {name} ({}) on gateway {gateway_name}",
-            config.freq_plan
-        );
-        inner.devices.insert(
-            name,
-            DeviceHandle {
+        let previous = inner.remove_device(name).expect("checked above");
+        let status = previous.status.clone();
+        drop(previous);
+        {
+            let mut status = status.lock().unwrap();
+            status.state = "paused";
+            status.dev_addr = None;
+            status.fcnt_up = None;
+            status.pending_uplinks = 0;
+        }
+        let spawn = |inner: &Inner, config: settings::Device| {
+            inner.spawn_device(
+                name,
                 config,
-                gateway: gateway_name,
-                sender,
-                status,
-                task,
-            },
-        );
-        Ok(())
+                status.clone(),
+                self.instant,
+                &self.metrics,
+                &self.default_server,
+            )
+        };
+        match spawn(&inner, config) {
+            Ok(handle) => {
+                info!("Restarted device {name} with new settings");
+                inner.devices.insert(name.to_string(), handle);
+                Ok(true)
+            }
+            Err(e) => {
+                // put the device back as it was
+                let handle = spawn(&inner, old)?;
+                inner.devices.insert(name.to_string(), handle);
+                Err(e)
+            }
+        }
     }
 
     pub async fn remove_device(&self, name: &str) -> Result {
         let mut inner = self.inner.lock().await;
-        let device = inner
-            .devices
-            .remove(name)
+        inner
+            .remove_device(name)
             .ok_or_else(|| Error::NotFound(format!("device {name}")))?;
-        if let Some(gateway) = inner.gateways.get(&device.gateway) {
-            gateway.devices.lock().unwrap().remove(name);
-        }
         info!("Removed device {name}");
         Ok(())
     }
@@ -317,7 +450,7 @@ impl Manager {
                     devices: inner
                         .devices
                         .values()
-                        .filter(|d| &d.gateway == name)
+                        .filter(|d| d.gateways().any(|gw| gw == name))
                         .count(),
                     last_error: stats.last_error.clone(),
                 }
@@ -328,7 +461,7 @@ impl Manager {
             .iter()
             .map(|(name, d)| DeviceView {
                 name: name.clone(),
-                gateway: d.gateway.clone(),
+                gateway: d.gateway().to_string(),
                 config: d.config.clone(),
                 status: d.status.lock().unwrap().clone(),
             })
@@ -362,4 +495,10 @@ impl Manager {
         };
         toml::to_string(&export).map_err(|e| Error::InvalidSetting(e.to_string()))
     }
+}
+
+fn same_credentials(a: &settings::Credentials, b: &settings::Credentials) -> bool {
+    a.dev_eui.eq_ignore_ascii_case(&b.dev_eui)
+        && a.app_eui.eq_ignore_ascii_case(&b.app_eui)
+        && a.app_key.eq_ignore_ascii_case(&b.app_key)
 }

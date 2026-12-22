@@ -20,7 +20,7 @@ pub enum Error {
     IoError(#[from] std::io::Error),
     #[error("metrics channel error")]
     MetricsChannel,
-    #[error("invalid frequency plan {0:?}, expected e.g. US915, US915_2, AU915_1, EU868, AS923_1")]
+    #[error("invalid frequency plan {0:?}, expected e.g. US915, US915_1, AU915_0, AU915_SB1, EU868, AS923_1")]
     InvalidRegionString(String),
     #[error("{0}")]
     InvalidSetting(String),

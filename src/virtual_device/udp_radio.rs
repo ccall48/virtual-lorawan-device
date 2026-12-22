@@ -15,6 +15,14 @@ pub enum Response {}
 #[derive(Debug)]
 pub enum Error {}
 
+/// A gateway that heard an uplink, and how well
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HeardBy {
+    pub gateway: String,
+    pub rssi: i32,
+    pub snr: f32,
+}
+
 /// Details of the most recent transmission, for status reporting
 #[derive(Debug, Clone)]
 pub struct TxInfo {
@@ -23,12 +31,32 @@ pub struct TxInfo {
     /// DevAddr and FCnt, if the frame was a data uplink
     pub dev_addr: Option<u32>,
     pub fcnt: Option<u16>,
+    pub heard_by: Vec<HeardBy>,
+}
+
+/// Pick which of `n` gateways hear an uplink: all of them, or a random 1..=max of them
+fn pick_gateways(n: usize, max: Option<u8>) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..n).collect();
+    let Some(max) = max else {
+        return indices;
+    };
+    let count = 1 + rand::random::<usize>() % (max as usize).min(n).max(1);
+    // partial Fisher-Yates shuffle
+    for i in 0..count.min(n) {
+        let j = i + rand::random::<usize>() % (n - i);
+        indices.swap(i, j);
+    }
+    indices.truncate(count.min(n));
+    indices.sort_unstable();
+    indices
 }
 
 #[derive(Debug)]
 pub struct UdpRadio {
     label: String,
-    uplink_tx: UplinkSender,
+    /// Gateways that can hear this device
+    gateways: Vec<(String, UplinkSender)>,
+    pub max_gateways: Option<u8>,
     lorawan_sender: mpsc::Sender<IntermediateEvent>,
     time: Instant,
     freq_plan: FrequencyPlan,
@@ -42,7 +70,8 @@ impl UdpRadio {
     pub fn new(
         label: String,
         time: Instant,
-        uplink_tx: UplinkSender,
+        gateways: Vec<(String, UplinkSender)>,
+        max_gateways: Option<u8>,
         freq_plan: FrequencyPlan,
     ) -> (
         UdpRadio,
@@ -54,7 +83,8 @@ impl UdpRadio {
             UdpRadio {
                 label,
                 time,
-                uplink_tx,
+                gateways,
+                max_gateways,
                 freq_plan,
                 timeout_id: 0,
                 lorawan_sender: lorawan_sender.clone(),
@@ -118,6 +148,53 @@ impl radio::PhyRxTx for UdpRadio {
                 let freq = freq_hz as f64 / 1_000_000.0;
                 debug!("Transmit @ {tmst} on {freq} MHz {datr_str}");
 
+                let mut heard_by = Vec::new();
+                for i in pick_gateways(self.gateways.len(), self.max_gateways) {
+                    // each gateway hears the device at its own signal strength, so the
+                    // network server can pick the best one for the downlink
+                    let rssi = -110 + (rand::random::<u32>() % 50) as i32;
+                    let snr = -20 + (rand::random::<u32>() % 121) as i32;
+                    let snr = snr as f32 / 10.0;
+                    let rxpk = RxPkV1 {
+                        chan: 0,
+                        codr: get_codr(&rf),
+                        data: buffer.to_vec(),
+                        datr: datr.clone(),
+                        freq,
+                        lsnr: snr,
+                        modu: semtech_udp::Modulation::LORA,
+                        rfch: 0,
+                        rssi,
+                        rssis: None,
+                        size: buffer.len() as u64,
+                        stat: CRC::OK,
+                        tmst,
+                        time: None,
+                    };
+                    // the gateway runtime fills in its own MAC
+                    let packet = Packet::from_rxpk(MacAddress::from([0; 8]), RxPk::V1(rxpk));
+                    let frame = UplinkFrame {
+                        device: self.label.clone(),
+                        tmst,
+                        packet,
+                    };
+                    let (name, sender) = &self.gateways[i];
+                    match sender.try_send(frame) {
+                        Ok(()) => heard_by.push(HeardBy {
+                            gateway: name.clone(),
+                            rssi,
+                            snr,
+                        }),
+                        // the gateway was removed
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            debug!("{} gateway {name} is gone", self.label)
+                        }
+                        Err(e) => warn!("Unable to queue uplink to gateway {name}: {e}"),
+                    }
+                }
+                // forget gateways that have been removed
+                self.gateways.retain(|(_, sender)| !sender.is_closed());
+
                 // MType 010 (unconfirmed) or 100 (confirmed) data up: DevAddr and FCnt
                 // are at fixed offsets in the (unencrypted) frame header
                 let is_data_up = buffer.len() >= 8 && matches!(buffer[0] >> 5, 0b010 | 0b100);
@@ -127,34 +204,8 @@ impl radio::PhyRxTx for UdpRadio {
                     dev_addr: is_data_up
                         .then(|| u32::from_le_bytes([buffer[1], buffer[2], buffer[3], buffer[4]])),
                     fcnt: is_data_up.then(|| u16::from_le_bytes([buffer[6], buffer[7]])),
+                    heard_by,
                 });
-
-                let rxpk = RxPkV1 {
-                    chan: 0,
-                    codr: get_codr(&rf),
-                    data: buffer.to_vec(),
-                    datr,
-                    freq,
-                    lsnr: 5.5,
-                    modu: semtech_udp::Modulation::LORA,
-                    rfch: 0,
-                    rssi: -112,
-                    rssis: None,
-                    size: buffer.len() as u64,
-                    stat: CRC::OK,
-                    tmst,
-                    time: None,
-                };
-                // the gateway runtime fills in its own MAC
-                let packet = Packet::from_rxpk(MacAddress::from([0; 8]), RxPk::V1(rxpk));
-                let frame = UplinkFrame {
-                    device: self.label.clone(),
-                    tmst,
-                    packet,
-                };
-                if let Err(e) = self.uplink_tx.try_send(frame) {
-                    warn!("Unable to queue uplink to gateway: {e}");
-                }
 
                 // units are in millis here because
                 // the lorawan device stack operates in millis
@@ -207,5 +258,27 @@ fn get_codr(rf: &radio::RfConfig) -> CodingRate {
         radio::CodingRate::_4_6 => CodingRate::_4_6,
         radio::CodingRate::_4_7 => CodingRate::_4_7,
         radio::CodingRate::_4_8 => CodingRate::_4_8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_gateways;
+
+    #[test]
+    fn picks_gateways() {
+        assert_eq!(pick_gateways(3, None), vec![0, 1, 2]);
+        assert_eq!(pick_gateways(0, None), Vec::<usize>::new());
+        assert_eq!(pick_gateways(3, Some(1)).len(), 1);
+        let mut sizes = [0; 3];
+        for _ in 0..500 {
+            let picked = pick_gateways(3, Some(2));
+            assert!(picked.windows(2).all(|w| w[0] < w[1]) && picked.iter().all(|i| *i < 3));
+            sizes[picked.len()] += 1;
+        }
+        // 1 or 2 gateways, never 0 or 3, and both happen
+        assert!(sizes[0] == 0 && sizes[1] > 0 && sizes[2] > 0);
+        // max larger than the number of gateways
+        assert!((1..=2).contains(&pick_gateways(2, Some(5)).len()));
     }
 }

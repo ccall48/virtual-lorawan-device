@@ -53,9 +53,18 @@ async fn main() -> Result<()> {
         settings.default_server.clone(),
     ));
 
-    // prune the default packet forwarder if others are defined
+    // drop the example "default" packet forwarder when others are defined, unless a device
+    // uses it (by name, or by naming no packet forwarder at all)
     let mut packet_forwarders = settings.packet_forwarder;
-    if packet_forwarders.len() > 1 {
+    let default_used = settings.device.values().any(|d| {
+        d.packet_forwarder
+            .as_deref()
+            .is_none_or(|gw| gw == manager::DEFAULT_GATEWAY)
+            || d.extra_gateways
+                .iter()
+                .any(|gw| gw == manager::DEFAULT_GATEWAY)
+    });
+    if packet_forwarders.len() > 1 && !default_used {
         packet_forwarders.remove(manager::DEFAULT_GATEWAY);
     }
     let mut packet_forwarders: Vec<_> = packet_forwarders.into_iter().collect();

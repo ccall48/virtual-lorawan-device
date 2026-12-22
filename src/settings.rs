@@ -84,10 +84,21 @@ pub struct Device {
     /// Whether periodic uplinks are confirmed
     #[serde(default = "default_confirmed")]
     pub confirmed: bool,
+    /// Make every Nth periodic uplink confirmed (like devices that check their link now and
+    /// then). Has no effect when `confirmed` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_every: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packet_forwarder: Option<String>,
+    /// More gateways that also hear this device's uplinks
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_gateways: Vec<String>,
+    /// If set, each uplink is heard by a random 1..=N of the device's gateways;
+    /// otherwise by all of them
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gateways: Option<u8>,
     /// Start paused: no joins or uplinks until resumed from the web UI
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
@@ -125,16 +136,39 @@ impl Device {
                 "fport must be in the range 1..=223".to_string(),
             ));
         }
+        if self.confirmed_every == Some(0) {
+            return Err(Error::InvalidSetting(
+                "confirmed_every must be at least 1".to_string(),
+            ));
+        }
+        if self.max_gateways == Some(0) {
+            return Err(Error::InvalidSetting(
+                "max_gateways must be at least 1".to_string(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for gw in self.packet_forwarder.iter().chain(&self.extra_gateways) {
+            if !seen.insert(gw) {
+                return Err(Error::InvalidSetting(format!(
+                    "gateway {gw} is listed more than once"
+                )));
+            }
+        }
         Ok(())
     }
 }
 
 /// A frequency plan: a LoRaWAN region plus, for the fixed channel plans
-/// (US915/AU915), an optional sub-band of 8 channels (1..=8).
+/// (US915/AU915), an optional sub-band of 8 channels.
+///
+/// Sub-bands are numbered from 0, like ChirpStack: `AU915_0` is channels 0-7 (sub-band 1),
+/// `AU915_1` is channels 8-15 (sub-band 2) and so on. `AU915_SB1`..`AU915_SB8` (numbered
+/// from 1) are also accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct FrequencyPlan {
     pub region: lorawan_device::Region,
+    /// Sub-band index, 0..=7
     pub subband: Option<u8>,
 }
 
@@ -152,7 +186,7 @@ pub fn frequency_plan_names() -> Vec<String> {
     let mut plans = Vec::new();
     for region in ["US915", "AU915"] {
         plans.push(region.to_string());
-        for sb in 1..=8 {
+        for sb in 0..8 {
             plans.push(format!("{region}_{sb}"));
         }
     }
@@ -196,11 +230,11 @@ impl FrequencyPlan {
         let top_125 = base_125 + 63 * 200_000;
         if (base_125..=top_125).contains(&freq_hz) && (freq_hz - base_125).is_multiple_of(200_000) {
             let channel = (freq_hz - base_125) / 200_000;
-            base_125 + ((subband - 1) * 8 + channel % 8) * 200_000
+            base_125 + (subband * 8 + channel % 8) * 200_000
         } else if (base_500..=base_500 + 7 * 1_600_000).contains(&freq_hz)
             && (freq_hz - base_500).is_multiple_of(1_600_000)
         {
-            base_500 + (subband - 1) * 1_600_000
+            base_500 + subband * 1_600_000
         } else {
             freq_hz
         }
@@ -249,10 +283,12 @@ impl FromStr for FrequencyPlan {
                         "AU915" => Region::AU915,
                         _ => return None,
                     };
-                    match sb.parse::<u8>() {
-                        Ok(sb) if (1..=8).contains(&sb) => Some((region, Some(sb))),
-                        _ => None,
-                    }
+                    // "SB1".."SB8" count from 1, a bare number counts from 0
+                    let index = match sb.strip_prefix("SB") {
+                        Some(n) => n.parse::<u8>().ok().filter(|n| (1..=8).contains(n))? - 1,
+                        None => sb.parse::<u8>().ok().filter(|n| *n < 8)?,
+                    };
+                    Some((region, Some(index)))
                 });
                 parsed.ok_or_else(|| Error::InvalidRegionString(input.to_string()))?
             }
@@ -435,8 +471,15 @@ mod tests {
         assert_eq!(plan.subband, Some(1));
         assert_eq!(plan.to_string(), "AU915_1");
 
-        let plan: FrequencyPlan = "US915-2".parse().unwrap();
-        assert_eq!(plan.subband, Some(2));
+        let plan: FrequencyPlan = "US915-0".parse().unwrap();
+        assert_eq!(plan.subband, Some(0));
+
+        // SB1..SB8 count from 1
+        let plan: FrequencyPlan = "us915_sb2".parse().unwrap();
+        assert_eq!(plan.subband, Some(1));
+        assert_eq!(plan.to_string(), "US915_1");
+        assert!("US915_SB0".parse::<FrequencyPlan>().is_err());
+        assert!("US915_SB9".parse::<FrequencyPlan>().is_err());
 
         let plan: FrequencyPlan = "eu868".parse().unwrap();
         assert_eq!(plan.region, lorawan_device::Region::EU868);
@@ -446,8 +489,7 @@ mod tests {
         assert_eq!(plan.region, lorawan_device::Region::AS923_3);
         assert_eq!(plan.subband, None);
 
-        assert!("US915_9".parse::<FrequencyPlan>().is_err());
-        assert!("US915_0".parse::<FrequencyPlan>().is_err());
+        assert!("US915_8".parse::<FrequencyPlan>().is_err());
         assert!("EU868_1".parse::<FrequencyPlan>().is_err());
         assert!("XX123".parse::<FrequencyPlan>().is_err());
 
@@ -459,19 +501,23 @@ mod tests {
 
     #[test]
     fn remaps_uplinks_into_subband() {
-        let au915_1: FrequencyPlan = "AU915_1".parse().unwrap();
-        // channel 13 (918.8 MHz) -> channel 5 of sub-band 1 (916.2 MHz)
-        assert_eq!(au915_1.remap_uplink_frequency(917_800_000), 916_200_000);
+        let au915_0: FrequencyPlan = "AU915_0".parse().unwrap();
+        // channel 13 (917.8 MHz) -> channel 5 of the first sub-band (916.2 MHz)
+        assert_eq!(au915_0.remap_uplink_frequency(917_800_000), 916_200_000);
         // 500 kHz channel 66 -> channel 64
-        assert_eq!(au915_1.remap_uplink_frequency(919_100_000), 915_900_000);
+        assert_eq!(au915_0.remap_uplink_frequency(919_100_000), 915_900_000);
 
-        let us915_2: FrequencyPlan = "US915_2".parse().unwrap();
+        // AU915_1 is channels 8-15 (916.8 - 918.2 MHz)
+        let au915_1: FrequencyPlan = "AU915_1".parse().unwrap();
+        assert_eq!(au915_1.remap_uplink_frequency(915_200_000), 916_800_000);
+
+        let us915_1: FrequencyPlan = "US915_1".parse().unwrap();
         // channel 0 -> channel 8 (903.9 MHz)
-        assert_eq!(us915_2.remap_uplink_frequency(902_300_000), 903_900_000);
+        assert_eq!(us915_1.remap_uplink_frequency(902_300_000), 903_900_000);
         // channel 63 -> channel 15 (905.3 MHz)
-        assert_eq!(us915_2.remap_uplink_frequency(914_900_000), 905_300_000);
+        assert_eq!(us915_1.remap_uplink_frequency(914_900_000), 905_300_000);
         // 500 kHz channel 64 -> 65
-        assert_eq!(us915_2.remap_uplink_frequency(903_000_000), 904_600_000);
+        assert_eq!(us915_1.remap_uplink_frequency(903_000_000), 904_600_000);
 
         let us915: FrequencyPlan = "US915".parse().unwrap();
         assert_eq!(us915.remap_uplink_frequency(914_900_000), 914_900_000);
@@ -479,12 +525,12 @@ mod tests {
         assert_eq!(eu868.remap_uplink_frequency(868_100_000), 868_100_000);
 
         // every 125 kHz channel lands inside the sub-band and keeps its RX1 index
-        for sb in 1..=8u32 {
+        for sb in 0..8u32 {
             let plan: FrequencyPlan = format!("US915_{sb}").parse().unwrap();
             for ch in 0..64u32 {
                 let freq = plan.remap_uplink_frequency(902_300_000 + ch * 200_000);
                 let new_ch = (freq - 902_300_000) / 200_000;
-                assert_eq!(new_ch / 8, sb - 1);
+                assert_eq!(new_ch / 8, sb);
                 assert_eq!(new_ch % 8, ch % 8);
             }
         }

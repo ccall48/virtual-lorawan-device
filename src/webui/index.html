@@ -1,28 +1,32 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Virtual LoRaWAN Devices</title>
+<script>
+  // apply the saved theme before the page paints (dark by default)
+  try { document.documentElement.dataset.theme = localStorage.getItem("theme") === "light" ? "light" : "dark"; } catch (e) {}
+</script>
 <style>
   :root {
+    color-scheme: light;
     --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #677085; --border: #dfe3ea;
     --accent: #2563eb; --accent-text: #fff; --ok: #15803d; --warn: #b45309; --bad: #b91c1c;
-    --ok-bg: #dcfce7; --warn-bg: #fef3c7; --bad-bg: #fee2e2; --code: #f1f3f6;
+    --ok-bg: #dcfce7; --warn-bg: #fef3c7; --bad-bg: #fee2e2; --code: #f1f3f6; --hover: #eef1f5;
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #12151b; --panel: #1b2029; --text: #e6e9ef; --muted: #98a1b3; --border: #2c3340;
-      --accent: #3b82f6; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171;
-      --ok-bg: #14321f; --warn-bg: #3a2c0b; --bad-bg: #3b1616; --code: #232a35;
-    }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #12151b; --panel: #1b2029; --text: #e6e9ef; --muted: #98a1b3; --border: #2c3340;
+    --accent: #3b82f6; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171;
+    --ok-bg: #14321f; --warn-bg: #3a2c0b; --bad-bg: #3b1616; --code: #232a35; --hover: #262d39;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; gap: 12px; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 2; }
   header h1 { font-size: 17px; margin: 0; font-weight: 600; }
   header .spacer { flex: 1; }
-  main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 20px; }
+  main { max-width: 1320px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 20px; }
   section { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
   section > h2 { font-size: 15px; margin: 0; padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
   section > h2 .count { color: var(--muted); font-weight: 400; }
@@ -31,8 +35,9 @@
   th { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
   tr:last-child td { border-bottom: none; }
   tr.device-row { cursor: pointer; }
-  tr.device-row:hover td { background: var(--code); }
+  tr.device-row:hover td { background: var(--hover); }
   td.actions { text-align: right; }
+  td.actions .icons { display: inline-flex; gap: 4px; }
   .table-wrap { overflow-x: auto; }
   .empty { padding: 18px 16px; color: var(--muted); }
   code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
@@ -43,22 +48,36 @@
   .badge.warn { background: var(--warn-bg); color: var(--warn); }
   .badge.bad { background: var(--bad-bg); color: var(--bad); }
   .badge.off { background: var(--border); color: var(--muted); }
-  button, .button { font: inherit; padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; text-decoration: none; display: inline-block; }
-  button:hover, .button:hover { border-color: var(--accent); }
+  button, .button { font: inherit; padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   button.danger { color: var(--bad); }
   button.small { padding: 2px 8px; font-size: 12.5px; }
-  button:disabled { opacity: .6; cursor: default; }
-  form.add { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; padding: 14px 16px; border-top: 1px solid var(--border); background: var(--code); }
-  form.add .title { width: 100%; font-weight: 600; font-size: 13px; }
-  label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  button.icon { padding: 5px; line-height: 0; }
+  button.icon.danger:hover:not(:disabled) { border-color: var(--bad); background: var(--bad-bg); }
+  button:disabled { opacity: .4; cursor: default; }
+  svg { display: block; flex: none; }
+  .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; padding: 2px; gap: 2px; }
+  .segmented button { border: none; padding: 5px; line-height: 0; color: var(--muted); background: transparent; }
+  .segmented button[aria-pressed="true"] { background: var(--code); color: var(--text); }
+  .segmented button:hover { color: var(--text); }
+  form.add { padding: 14px 16px; border-top: 1px solid var(--border); background: var(--code); }
+  form.add .title { font-weight: 600; font-size: 13px; margin-bottom: 10px; }
+  .fields { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  label, fieldset { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  fieldset { border: none; margin: 0; padding: 0; }
+  fieldset legend { padding: 0; margin-bottom: 4px; }
+  fieldset .checks { display: flex; flex-wrap: wrap; gap: 4px 12px; min-height: 30px; align-items: center; }
   label.check { flex-direction: row; align-items: center; gap: 6px; font-size: 13px; color: var(--text); padding-bottom: 6px; }
+  fieldset .checks label.check { padding-bottom: 0; }
   input, select { font: inherit; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); min-width: 0; }
+  input:disabled { opacity: .5; }
   input.mono { width: 21ch; }
   input.key { width: 36ch; }
+  input.num { width: 9ch; }
   .with-btn { display: flex; gap: 4px; }
   .details td { background: var(--code); white-space: normal; padding: 12px 16px; }
-  .details .grid { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(320px, 2fr); gap: 20px; }
+  .details .grid { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(320px, 2fr); gap: 20px; }
   .details dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
   .details dt { color: var(--muted); }
   .details dd { margin: 0; word-break: break-all; }
@@ -69,13 +88,15 @@
   #toast.show { opacity: 1; }
   #toast.error { background: var(--bad); color: #fff; }
   dialog { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); padding: 0; width: min(460px, 92vw); }
-  dialog::backdrop { background: rgba(0,0,0,.35); }
-  dialog form { display: grid; gap: 12px; padding: 18px; }
+  dialog.wide { width: min(820px, 94vw); }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  dialog form { display: grid; gap: 14px; padding: 18px; }
   dialog h3 { margin: 0; font-size: 15px; }
   dialog .row { display: flex; gap: 12px; }
   dialog .row > * { flex: 1; }
   dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; }
   .hint { font-size: 12px; color: var(--muted); }
+  .form-error { font-size: 13px; color: var(--bad); background: var(--bad-bg); border-radius: 6px; padding: 6px 10px; }
 </style>
 </head>
 <body>
@@ -83,7 +104,11 @@
   <h1>Virtual LoRaWAN Devices</h1>
   <span id="api-status" class="badge warn">connecting…</span>
   <span class="spacer"></span>
-  <a class="button" href="/api/config.toml" target="_blank" title="Running configuration in settings.toml format">Export settings.toml</a>
+  <a class="button" href="/api/config.toml" target="_blank" title="Running configuration in settings.toml format"><span data-icon="download"></span>Export settings.toml</a>
+  <span class="segmented" role="group" aria-label="Colour theme">
+    <button type="button" data-theme-choice="light" title="Light mode" aria-label="Light mode"><span data-icon="sun"></span></button>
+    <button type="button" data-theme-choice="dark" title="Dark mode" aria-label="Dark mode"><span data-icon="moon"></span></button>
+  </span>
 </header>
 <main>
   <section>
@@ -95,40 +120,24 @@
     <div class="empty" id="gw-empty" hidden>No gateways. Add one below to connect to a network server.</div>
     <form class="add" id="add-gateway">
       <div class="title">Add gateway (Semtech UDP packet forwarder)</div>
-      <label>Name<input name="name" required placeholder="gw1" pattern="[A-Za-z0-9_\-]{1,32}"></label>
-      <label>Network server host:port<input name="host" required placeholder="127.0.0.1:1700"></label>
-      <label>Gateway EUI / MAC (blank = random)<input name="mac" class="mono" placeholder="0807060504030201" pattern="[0-9A-Fa-f]{16}"></label>
-      <button class="primary">Add gateway</button>
+      <div class="fields">
+        <label>Name<input name="name" required placeholder="gw1" pattern="[A-Za-z0-9_\-]{1,32}"></label>
+        <label>Network server host:port<input name="host" required placeholder="127.0.0.1:1700"></label>
+        <label>Gateway EUI / MAC (blank = random)<input name="mac" class="mono" placeholder="0807060504030201" pattern="[0-9A-Fa-f]{16}"></label>
+        <button class="primary">Add gateway</button>
+      </div>
     </form>
   </section>
 
   <section>
     <h2>Devices <span class="count" id="dev-count"></span></h2>
     <div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>State</th><th>Plan</th><th>Gateway</th><th>DevEUI</th><th>DevAddr</th><th>FCnt</th><th>Up / Down</th><th>Last uplink</th><th>Last downlink</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>State</th><th>Plan</th><th>Gateways</th><th>DevEUI</th><th>DevAddr</th><th>FCnt</th><th>Up / Down</th><th>Last uplink</th><th>Last downlink</th><th></th></tr></thead>
       <tbody id="devices"></tbody>
     </table></div>
     <div class="empty" id="dev-empty" hidden>No devices yet.</div>
-    <form class="add" id="add-device">
-      <div class="title">Add device (OTAA) — register the same DevEUI / AppEUI (JoinEUI) / AppKey on your network server</div>
-      <label>Name<input name="name" required placeholder="sensor1" pattern="[A-Za-z0-9_\-]{1,32}"></label>
-      <label>Gateway<select name="gateway" id="gateway-select"></select></label>
-      <label>Frequency plan<select name="freq_plan" id="plan-select"></select></label>
-      <label>Datarate<select name="datarate" id="dr-select"></select></label>
-      <label>DevEUI<span class="with-btn"><input name="dev_eui" class="mono" pattern="[0-9A-Fa-f]{16}" placeholder="random"><button type="button" class="small" data-gen="dev_eui:8" title="Generate">⟳</button></span></label>
-      <label>AppEUI / JoinEUI<span class="with-btn"><input name="app_eui" class="mono" pattern="[0-9A-Fa-f]{16}" placeholder="random"><button type="button" class="small" data-gen="app_eui:8" title="Generate">⟳</button></span></label>
-      <label>AppKey<span class="with-btn"><input name="app_key" class="mono key" pattern="[0-9A-Fa-f]{32}" placeholder="random"><button type="button" class="small" data-gen="app_key:16" title="Generate">⟳</button></span></label>
-      <label>Uplink every (s, 0 = manual only)<input name="secs_between_transmits" type="number" min="0" value="60" style="width:10ch"></label>
-      <label>Payload<select name="payload_mode" id="payload-mode">
-        <option value="random">Random 4 bytes</option>
-        <option value="lpp">Fake sensor (Cayenne LPP)</option>
-        <option value="hex">Fixed hex…</option>
-      </select></label>
-      <label id="payload-hex-label" hidden>Hex payload<input name="payload_hex" class="mono" placeholder="01020304"></label>
-      <label>FPort (blank = random)<input name="fport" type="number" min="1" max="223" style="width:9ch"></label>
-      <label class="check"><input type="checkbox" name="confirmed"> Confirmed uplinks</label>
-      <label class="check"><input type="checkbox" name="paused"> Start paused</label>
-      <button class="primary">Add device</button>
+    <form class="add device-form" id="add-device" data-mode="add">
+      <div class="title">Add device (OTAA): register the same DevEUI, AppEUI (JoinEUI) and AppKey on your network server</div>
     </form>
   </section>
 </main>
@@ -136,7 +145,7 @@
 <dialog id="uplink-dialog">
   <form method="dialog" id="uplink-form">
     <h3>Send uplink from <span id="uplink-device"></span></h3>
-    <label>Payload — hex bytes, or <code>lpp</code> / <code>random</code> / <code>random:N</code>
+    <label>Payload: hex bytes, or <code>lpp</code> / <code>random</code> / <code>random:N</code>
       <input name="payload" class="mono" placeholder="device default" autocomplete="off"></label>
     <div class="row">
       <label>FPort<input name="fport" type="number" min="1" max="223" placeholder="default"></label>
@@ -149,20 +158,54 @@
     </div>
   </form>
 </dialog>
+
+<dialog id="edit-dialog" class="wide">
+  <form class="device-form" id="edit-form" data-mode="edit">
+    <h3>Edit <span id="edit-device"></span></h3>
+  </form>
+</dialog>
 <div id="toast"></div>
 
 <script>
 const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const expanded = new Set();
 let state = { gateways: [], devices: [], freq_plans: [] };
+
+// ---- icons (24px stroke icons, drawn at 16px) ----
+const ICONS = {
+  send: '<path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/>',
+  rejoin: '<path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.5 9a9 9 0 0 1 14.9-3.4L23 10M1 14l4.6 4.4A9 9 0 0 0 20.5 15"/>',
+  pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+  play: '<path d="M6 4l14 8-14 8z"/>',
+  edit: '<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/>',
+  trash: '<path d="M3 6h18"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
+  sun: '<circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v2.5M12 20v2.5M4.2 4.2l1.8 1.8M18 18l1.8 1.8M1.5 12H4M20 12h2.5M4.2 19.8 6 18M18 6l1.8-1.8"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  shuffle: '<path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/>',
+};
+const icon = (name) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
+const iconButton = (act, name, iconName, label, { danger = false, disabled = false, title = label } = {}) =>
+  `<button type="button" class="icon${danger ? " danger" : ""}" data-act="${act}" data-name="${esc(name)}" title="${esc(title)}" aria-label="${esc(label)} ${esc(name)}"${disabled ? " disabled" : ""}>${icon(iconName)}</button>`;
+$$("[data-icon]").forEach((el) => (el.outerHTML = icon(el.dataset.icon)));
+
+// ---- theme ----
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  try { localStorage.setItem("theme", theme); } catch (e) {}
+  $$("[data-theme-choice]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themeChoice === theme)));
+}
+$$("[data-theme-choice]").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.themeChoice)));
+setTheme(document.documentElement.dataset.theme || "dark");
 
 function toast(msg, error = false) {
   const t = $("#toast");
   t.textContent = msg;
   t.className = "show" + (error ? " error" : "");
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.className = ""), error ? 5000 : 2500);
+  toast.timer = setTimeout(() => (t.className = ""), error ? 5000 : 3000);
 }
 
 async function api(method, path, body) {
@@ -186,6 +229,17 @@ function ago(unix) {
 }
 const clock = (unix) => new Date(unix * 1000).toLocaleTimeString();
 const short = (hex, n = 16) => hex && hex.length > n ? hex.slice(0, n) + "…" : hex;
+const deviceGateways = (d) => [d.gateway, ...(d.config.extra_gateways || [])];
+
+// "AU915_0" -> "AU915_0 · sub-band 1 · 915.2–916.6 MHz"
+function planLabel(p) {
+  const m = /^(US915|AU915)_(\d)$/.exec(p);
+  if (m) {
+    const lo = (m[1] === "US915" ? 902.3 : 915.2) + 1.6 * Number(m[2]);
+    return `${p} · sub-band ${Number(m[2]) + 1} · ${lo.toFixed(1)}–${(lo + 1.4).toFixed(1)} MHz`;
+  }
+  return p === "US915" || p === "AU915" ? `${p} · all 64 channels` : p;
+}
 
 function stateBadge(s) {
   const cls = { joined: "ok", joining: "warn", starting: "warn", paused: "off" }[s] || "bad";
@@ -204,13 +258,8 @@ function renderGateways() {
       <td><b>${esc(g.name)}</b></td><td>${status}</td><td class="mono">${esc(g.mac)}</td>
       <td class="mono">${esc(g.host)}</td><td>${g.devices}</td><td>${g.uplinks}</td><td>${g.downlinks}</td>
       <td>${g.downlinks_late || ""}</td>
-      <td class="actions"><button class="small danger" data-remove-gw="${esc(g.name)}">Remove</button></td></tr>`;
+      <td class="actions">${iconButton("remove-gw", g.name, "trash", "Remove gateway", { danger: true })}</td></tr>`;
   }).join("");
-
-  const sel = $("#gateway-select");
-  const current = sel.value;
-  sel.innerHTML = gws.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("");
-  if (gws.some((g) => g.name === current)) sel.value = current;
 }
 
 function renderDevices() {
@@ -220,37 +269,45 @@ function renderDevices() {
   $("#devices").innerHTML = devs.map((d) => {
     const s = d.status, c = d.config;
     const up = s.last_uplink, down = s.last_downlink;
-    const upCell = up ? `<span class="mono" title="${esc(up.payload)}">${esc(short(up.payload) || "(empty)")}</span> <span class="muted">:${up.fport} ${ago(up.at)}</span>` : "";
+    const gws = deviceGateways(d);
+    const heard = up?.heard_by?.length ? ` · ${up.heard_by.length} gw` : "";
+    const upCell = up ? `<span class="mono" title="${esc(up.payload)}">${esc(short(up.payload) || "(empty)")}</span> <span class="muted">:${up.fport}${up.confirmed ? " C" : ""}${heard} ${ago(up.at)}</span>` : "";
     const downCell = down ? `<span class="mono" title="${esc(down.payload || "")}">${esc(short(down.payload) || "ack")}</span> <span class="muted">${down.fport ? ":" + down.fport : ""} ${ago(down.at)}</span>` : "";
+    const resume = "Resume the device first";
     const row = `<tr class="device-row" data-device="${esc(d.name)}">
       <td><b>${expanded.has(d.name) ? "▾" : "▸"} ${esc(d.name)}</b></td>
       <td>${stateBadge(s.state)}${s.pending_uplinks ? ` <span class="muted" title="queued uplinks">+${s.pending_uplinks}</span>` : ""}</td>
       <td>${esc(c.freq_plan)}${c.datarate != null ? ` <span class="muted">DR${c.datarate}</span>` : ""}</td>
-      <td>${esc(d.gateway)}</td>
+      <td title="${esc(gws.join(", "))}">${esc(d.gateway)}${gws.length > 1 ? ` <span class="muted">+${gws.length - 1}</span>` : ""}</td>
       <td class="mono">${esc(c.credentials.dev_eui)}</td>
       <td class="mono">${esc(s.dev_addr || "")}</td>
       <td>${s.fcnt_up ?? ""}</td>
       <td>${s.uplinks} / ${s.downlinks}</td>
       <td>${upCell}</td><td>${downCell}</td>
-      <td class="actions">
-        <button class="small" data-uplink="${esc(d.name)}"${c.paused ? " disabled title=\"Resume the device first\"" : ""}>Send uplink</button>
-        <button class="small" data-rejoin="${esc(d.name)}"${c.paused ? " disabled title=\"Resume the device first\"" : ""}>Rejoin</button>
+      <td class="actions"><span class="icons">
+        ${iconButton("uplink", d.name, "send", "Send uplink", { disabled: c.paused, title: c.paused ? resume : "Send uplink" })}
+        ${iconButton("rejoin", d.name, "rejoin", "Rejoin", { disabled: c.paused, title: c.paused ? resume : "Rejoin (new session)" })}
         ${c.paused
-          ? `<button class="small" data-resume="${esc(d.name)}">Resume</button>`
-          : `<button class="small" data-pause="${esc(d.name)}" title="Stop joining and sending uplinks">Pause</button>`}
-        <button class="small danger" data-remove-dev="${esc(d.name)}">Remove</button>
-      </td></tr>`;
+          ? iconButton("resume", d.name, "play", "Resume")
+          : iconButton("pause", d.name, "pause", "Pause", { title: "Pause: stop joining and sending" })}
+        ${iconButton("edit", d.name, "edit", "Edit", { disabled: !c.paused, title: c.paused ? "Edit settings" : "Pause the device to edit it" })}
+        ${iconButton("remove-dev", d.name, "trash", "Remove device", { danger: true })}
+      </span></td></tr>`;
     if (!expanded.has(d.name)) return row;
     const log = [...s.log].reverse().map((l) => `<div><span class="t">${clock(l.at)}</span>${esc(l.msg)}</div>`).join("") || `<div class="muted">No events yet</div>`;
+    const confirmed = c.confirmed ? "all confirmed" : c.confirmed_every ? `every ${c.confirmed_every}th confirmed` : "unconfirmed";
+    const heardBy = up?.heard_by?.map((h) => `${esc(h.gateway)} <span class="muted">${h.rssi} dBm / ${h.snr} dB</span>`).join(", ");
     return row + `<tr class="details"><td colspan="11"><div class="grid">
       <dl>
         <dt>DevEUI</dt><dd class="mono">${esc(c.credentials.dev_eui)}</dd>
         <dt>AppEUI</dt><dd class="mono">${esc(c.credentials.app_eui)}</dd>
         <dt>AppKey</dt><dd class="mono">${esc(c.credentials.app_key)}</dd>
-        <dt>Frequency plan</dt><dd>${esc(c.freq_plan)}</dd>
-        <dt>Payload</dt><dd>${esc(c.payload)}${c.fport ? `, fport ${c.fport}` : ", random fport"}${c.confirmed ? ", confirmed" : ""}</dd>
+        <dt>Frequency plan</dt><dd>${esc(planLabel(c.freq_plan))}</dd>
+        <dt>Gateways</dt><dd>${esc(gws.join(", "))}${gws.length > 1 ? (c.max_gateways ? `, random 1–${c.max_gateways} per uplink` : ", all hear every uplink") : ""}</dd>
+        <dt>Payload</dt><dd>${esc(c.payload)}${c.fport ? `, fport ${c.fport}` : ", random fport"}, ${confirmed}</dd>
         <dt>Interval</dt><dd>${c.secs_between_transmits ? `every ${c.secs_between_transmits}s` : "manual only"}</dd>
         <dt>Last uplink</dt><dd>${up ? `${up.freq_mhz ?? "?"} MHz ${esc(up.datr ?? "")}, fcnt ${up.fcnt ?? "?"}, <span class="mono">${esc(up.payload)}</span>` : "—"}</dd>
+        <dt>Heard by</dt><dd>${heardBy || "—"}</dd>
         <dt>Joins</dt><dd>${s.joins} ok, ${s.join_failures} without accept</dd>
         <dt>Missing ACKs</dt><dd>${s.no_acks}</dd>
       </dl>
@@ -259,23 +316,131 @@ function renderDevices() {
   }).join("");
 }
 
-function renderForms() {
-  const plan = $("#plan-select");
-  if (!plan.options.length) {
-    plan.innerHTML = state.freq_plans.map((p) => `<option>${esc(p)}</option>`).join("");
-    plan.value = state.freq_plans.includes("US915_2") ? "US915_2" : state.freq_plans[0];
-    renderDatarates();
-  }
+// ---- device form, shared by "add" and "edit" ----
+function deviceFieldsHTML(mode) {
+  const gen = (field, bytes) => `<button type="button" class="icon" data-gen="${field}:${bytes}" title="Generate random" aria-label="Generate random ${field}">${icon("shuffle")}</button>`;
+  return `<div class="fields">
+    ${mode === "add" ? `<label>Name<input name="name" required placeholder="sensor1" pattern="[A-Za-z0-9_\\-]{1,32}"></label>` : ""}
+    <label>Gateway<select name="gateway" data-role="gateway"></select></label>
+    <fieldset><legend>Also heard by</legend><div class="checks" data-role="extra-gateways"></div></fieldset>
+    <label title="Each uplink is heard by a random 1 to N of the device's gateways">Max gateways per uplink<input name="max_gateways" class="num" type="number" min="1" max="255" placeholder="all"></label>
+    <label>Frequency plan<select name="freq_plan" data-role="plan"></select></label>
+    <label>Datarate<select name="datarate" data-role="dr"></select></label>
+    <label>DevEUI<span class="with-btn"><input name="dev_eui" class="mono" pattern="[0-9A-Fa-f]{16}" placeholder="random">${gen("dev_eui", 8)}</span></label>
+    <label>AppEUI / JoinEUI<span class="with-btn"><input name="app_eui" class="mono" pattern="[0-9A-Fa-f]{16}" placeholder="random">${gen("app_eui", 8)}</span></label>
+    <label>AppKey<span class="with-btn"><input name="app_key" class="mono key" pattern="[0-9A-Fa-f]{32}" placeholder="random">${gen("app_key", 16)}</span></label>
+    <label>Uplink every (s, 0 = manual only)<input name="secs_between_transmits" class="num" type="number" min="0" value="60"></label>
+    <label>Payload<select name="payload_mode" data-role="payload-mode">
+      <option value="random">Random bytes</option>
+      <option value="lpp">Fake sensor (Cayenne LPP)</option>
+      <option value="hex">Fixed hex…</option>
+    </select></label>
+    <label data-show="random">Bytes<input name="payload_len" class="num" type="number" min="0" max="222" value="4"></label>
+    <label data-show="hex" hidden>Hex payload<input name="payload_hex" class="mono" placeholder="01020304"></label>
+    <label>FPort (blank = random)<input name="fport" class="num" type="number" min="1" max="223"></label>
+    <label class="check"><input type="checkbox" name="confirmed"> All uplinks confirmed</label>
+    <label title="Like devices that confirm now and then to check their link">Confirm every Nth uplink<input name="confirmed_every" class="num" type="number" min="1" placeholder="off"></label>
+    ${mode === "add" ? `<label class="check"><input type="checkbox" name="paused"> Start paused</label><button class="primary">Add device</button>` : ""}
+  </div>`;
 }
 
-function renderDatarates() {
-  const plan = $("#plan-select").value || "";
+for (const form of $$(".device-form")) {
+  form.insertAdjacentHTML("beforeend", deviceFieldsHTML(form.dataset.mode));
+  form.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-gen]");
+    if (!btn) return;
+    const [field, bytes] = btn.dataset.gen.split(":");
+    form.elements[field].value = randomHex(Number(bytes));
+  });
+  form.elements.freq_plan.addEventListener("change", () => renderDatarates(form));
+  form.elements.gateway.addEventListener("change", () => renderExtraGateways(form));
+  form.elements.payload_mode.addEventListener("change", () => syncPayloadMode(form));
+  form.elements.confirmed.addEventListener("change", () => syncConfirmed(form));
+}
+$("#edit-form").insertAdjacentHTML("beforeend", `
+  <div class="hint">Interval, payload, FPort, datarate and confirmation changes apply straight away. Changing the frequency plan, keys or gateways restarts the device: it joins again when you resume it.</div>
+  <div class="form-error" data-role="error" hidden></div>
+  <div class="buttons"><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>`);
+
+function syncPayloadMode(form) {
+  const mode = form.elements.payload_mode.value;
+  $$("[data-show]", form).forEach((el) => (el.hidden = el.dataset.show !== mode));
+}
+function syncConfirmed(form) {
+  form.elements.confirmed_every.disabled = form.elements.confirmed.checked;
+}
+
+function renderDatarates(form) {
+  const plan = form.elements.freq_plan.value || "";
   const max = plan.startsWith("US915") ? 4 : plan.startsWith("AU915") ? 6 : 5;
-  const sel = $("#dr-select");
+  const sel = form.elements.datarate;
   const current = sel.value;
   sel.innerHTML = `<option value="">Default (DR0)</option>` +
     Array.from({ length: max + 1 }, (_, i) => `<option value="${i}">DR${i}</option>`).join("");
   if (current && Number(current) <= max) sel.value = current;
+}
+
+function renderGatewaySelect(form) {
+  const sel = form.elements.gateway;
+  const names = state.gateways.map((g) => g.name);
+  if (sel.dataset.names !== names.join(",")) {
+    const current = sel.value;
+    sel.innerHTML = names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+    sel.dataset.names = names.join(",");
+    if (names.includes(current)) sel.value = current;
+    renderExtraGateways(form);
+  }
+}
+
+function renderExtraGateways(form, checked) {
+  const box = $('[data-role="extra-gateways"]', form);
+  checked = checked ?? $$("input", box).filter((i) => i.checked).map((i) => i.value);
+  const main = form.elements.gateway.value;
+  const others = state.gateways.map((g) => g.name).filter((n) => n !== main);
+  box.innerHTML = others.length
+    ? others.map((n) => `<label class="check"><input type="checkbox" name="extra_gateway" value="${esc(n)}"${checked.includes(n) ? " checked" : ""}> ${esc(n)}</label>`).join("")
+    : `<span class="muted">no other gateways</span>`;
+}
+
+function renderPlans(form, preferred) {
+  const sel = form.elements.freq_plan;
+  if (sel.options.length) return;
+  sel.innerHTML = state.freq_plans.map((p) => `<option value="${esc(p)}">${esc(planLabel(p))}</option>`).join("");
+  sel.value = state.freq_plans.includes(preferred) ? preferred : state.freq_plans[0];
+  renderDatarates(form);
+}
+
+function renderForms() {
+  // default to the plan most devices use
+  const counts = {};
+  state.devices.forEach((d) => (counts[d.config.freq_plan] = (counts[d.config.freq_plan] || 0) + 1));
+  const common = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0] || "US915_1";
+  for (const form of $$(".device-form")) {
+    renderPlans(form, common);
+    renderGatewaySelect(form);
+  }
+}
+
+function readDeviceForm(form) {
+  const f = new FormData(form);
+  const num = (k) => (f.get(k) === "" || f.get(k) == null ? null : Number(f.get(k)));
+  const mode = f.get("payload_mode");
+  const len = num("payload_len") ?? 4;
+  const gateways = [f.get("gateway"), ...f.getAll("extra_gateway")].filter(Boolean);
+  return {
+    gateways: gateways.length ? gateways : null,
+    max_gateways: num("max_gateways"),
+    freq_plan: f.get("freq_plan"),
+    datarate: num("datarate"),
+    dev_eui: f.get("dev_eui"),
+    app_eui: f.get("app_eui"),
+    app_key: f.get("app_key"),
+    secs_between_transmits: num("secs_between_transmits"),
+    payload: mode === "hex" ? f.get("payload_hex") : mode === "random" ? `random:${len}` : mode,
+    fport: num("fport"),
+    confirmed: f.get("confirmed") === "on",
+    confirmed_every: f.get("confirmed") === "on" ? null : num("confirmed_every"),
+  };
 }
 
 async function refresh() {
@@ -294,8 +459,9 @@ async function refresh() {
 
 async function act(fn, success) {
   try {
-    await fn();
-    if (success) toast(success);
+    const result = await fn();
+    const msg = typeof success === "function" ? success(result) : success;
+    if (msg) toast(msg);
   } catch (e) {
     toast(e.message, true);
   }
@@ -315,69 +481,47 @@ $("#add-gateway").addEventListener("submit", (ev) => {
 
 $("#add-device").addEventListener("submit", (ev) => {
   ev.preventDefault();
-  const f = new FormData(ev.target);
-  const mode = f.get("payload_mode");
-  const num = (k) => (f.get(k) === "" || f.get(k) == null ? null : Number(f.get(k)));
-  const body = {
-    name: f.get("name"),
-    gateway: f.get("gateway"),
-    freq_plan: f.get("freq_plan"),
-    datarate: num("datarate"),
-    dev_eui: f.get("dev_eui"),
-    app_eui: f.get("app_eui"),
-    app_key: f.get("app_key"),
-    secs_between_transmits: num("secs_between_transmits"),
-    payload: mode === "hex" ? f.get("payload_hex") : mode,
-    fport: num("fport"),
-    confirmed: f.get("confirmed") === "on",
-    paused: f.get("paused") === "on",
-  };
+  const form = ev.target;
+  const body = { name: form.elements.name.value, paused: form.elements.paused.checked, ...readDeviceForm(form) };
   act(async () => {
     const res = await api("POST", "/api/devices", body);
     expanded.add(res.name);
-    for (const k of ["name", "dev_eui", "app_eui", "app_key"]) ev.target.elements[k].value = "";
-  }, `Device ${f.get("name")} added`);
-});
-
-$("#add-device").addEventListener("click", (ev) => {
-  const gen = ev.target.dataset.gen;
-  if (!gen) return;
-  const [field, bytes] = gen.split(":");
-  ev.target.form.elements[field].value = randomHex(Number(bytes));
-});
-$("#plan-select").addEventListener("change", renderDatarates);
-$("#payload-mode").addEventListener("change", (ev) => {
-  $("#payload-hex-label").hidden = ev.target.value !== "hex";
+    for (const k of ["name", "dev_eui", "app_eui", "app_key"]) form.elements[k].value = "";
+  }, `Device ${body.name} added`);
 });
 
 $("#gateways").addEventListener("click", (ev) => {
-  const name = ev.target.dataset.removeGw;
-  if (!name) return;
-  const n = state.gateways.find((g) => g.name === name)?.devices || 0;
-  if (!confirm(`Remove gateway ${name}${n ? ` and its ${n} device(s)` : ""}?`)) return;
+  const btn = ev.target.closest("button[data-act]");
+  if (!btn) return;
+  const name = btn.dataset.name;
+  const g = state.gateways.find((x) => x.name === name);
+  const own = state.devices.filter((d) => d.gateway === name).length;
+  if (!confirm(`Remove gateway ${name}?${own ? `\n${own} device(s) using it as their main gateway will be removed too.` : ""}`)) return;
   act(() => api("DELETE", `/api/gateways/${encodeURIComponent(name)}`), `Gateway ${name} removed`);
 });
 
 $("#devices").addEventListener("click", (ev) => {
-  const t = ev.target;
-  if (t.dataset.removeDev) {
-    if (confirm(`Remove device ${t.dataset.removeDev}?`))
-      act(() => api("DELETE", `/api/devices/${encodeURIComponent(t.dataset.removeDev)}`), `Device ${t.dataset.removeDev} removed`);
-  } else if (t.dataset.pause) {
-    act(() => api("POST", `/api/devices/${encodeURIComponent(t.dataset.pause)}/pause`), `${t.dataset.pause} paused`);
-  } else if (t.dataset.resume) {
-    act(() => api("POST", `/api/devices/${encodeURIComponent(t.dataset.resume)}/resume`), `${t.dataset.resume} resumed`);
-  } else if (t.dataset.rejoin) {
-    act(() => api("POST", `/api/devices/${encodeURIComponent(t.dataset.rejoin)}/rejoin`), `${t.dataset.rejoin} rejoining`);
-  } else if (t.dataset.uplink) {
-    openUplink(t.dataset.uplink);
-  } else if (!t.closest("button")) {
-    const row = t.closest("tr.device-row");
-    if (!row) return;
-    const name = row.dataset.device;
-    expanded.has(name) ? expanded.delete(name) : expanded.add(name);
-    renderDevices();
+  const btn = ev.target.closest("button[data-act]");
+  if (btn) {
+    const name = btn.dataset.name, path = `/api/devices/${encodeURIComponent(name)}`;
+    switch (btn.dataset.act) {
+      case "remove-dev":
+        if (confirm(`Remove device ${name}?`)) act(() => api("DELETE", path), `Device ${name} removed`);
+        break;
+      case "pause": act(() => api("POST", `${path}/pause`), `${name} paused`); break;
+      case "resume": act(() => api("POST", `${path}/resume`), `${name} resumed`); break;
+      case "rejoin": act(() => api("POST", `${path}/rejoin`), `${name} rejoining`); break;
+      case "uplink": openUplink(name); break;
+      case "edit": openEdit(name); break;
+    }
+    return;
   }
+  if (ev.target.closest("button")) return;
+  const row = ev.target.closest("tr.device-row");
+  if (!row) return;
+  const name = row.dataset.device;
+  expanded.has(name) ? expanded.delete(name) : expanded.add(name);
+  renderDevices();
 });
 
 function openUplink(name) {
@@ -405,6 +549,55 @@ $("#uplink-dialog").addEventListener("close", () => {
   }), `Uplink queued on ${name}`);
 });
 
+function openEdit(name) {
+  const d = state.devices.find((x) => x.name === name);
+  if (!d) return;
+  const c = d.config, form = $("#edit-form"), el = form.elements;
+  form.dataset.device = name;
+  $("#edit-device").textContent = name;
+  renderForms();
+  el.gateway.value = d.gateway;
+  renderExtraGateways(form, c.extra_gateways || []);
+  el.max_gateways.value = c.max_gateways ?? "";
+  el.freq_plan.value = c.freq_plan;
+  renderDatarates(form);
+  el.datarate.value = c.datarate ?? "";
+  el.dev_eui.value = c.credentials.dev_eui;
+  el.app_eui.value = c.credentials.app_eui;
+  el.app_key.value = c.credentials.app_key;
+  el.secs_between_transmits.value = c.secs_between_transmits;
+  const random = /^random(?::(\d+))?$/.exec(c.payload);
+  el.payload_mode.value = random ? "random" : c.payload === "lpp" ? "lpp" : "hex";
+  el.payload_len.value = random ? (random[1] ?? 4) : 4;
+  el.payload_hex.value = random || c.payload === "lpp" ? "" : c.payload;
+  syncPayloadMode(form);
+  el.fport.value = c.fport ?? "";
+  el.confirmed.checked = !!c.confirmed;
+  el.confirmed_every.value = c.confirmed_every ?? "";
+  syncConfirmed(form);
+  $('[data-role="error"]', form).hidden = true;
+  $("#edit-dialog").showModal();
+}
+
+$("#edit-form").addEventListener("click", (ev) => {
+  if (ev.target.closest("[data-close]")) $("#edit-dialog").close();
+});
+$("#edit-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const form = ev.target, name = form.dataset.device;
+  const error = $('[data-role="error"]', form);
+  api("PUT", `/api/devices/${encodeURIComponent(name)}`, readDeviceForm(form)).then((res) => {
+    $("#edit-dialog").close();
+    toast(res.restarted ? `${name} saved; it will join again when resumed` : `${name} saved`);
+    refresh();
+  }, (e) => {
+    // the dialog covers the toast, so show the error inside it
+    error.textContent = e.message;
+    error.hidden = false;
+  });
+});
+
+for (const form of $$(".device-form")) { syncPayloadMode(form); syncConfirmed(form); }
 refresh();
 setInterval(refresh, 2000);
 </script>

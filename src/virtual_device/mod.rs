@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::time::{sleep, Duration};
 pub(crate) use udp_radio::mpsc;
+pub use udp_radio::HeardBy;
 use udp_radio::UdpRadio;
 mod udp_radio;
 
@@ -40,6 +41,8 @@ pub enum IntermediateEvent {
     Pause,
     /// Undo a pause: rejoin if there is no session, otherwise restart periodic uplinks
     Resume,
+    /// New settings that don't need a new session (interval, payload, datarate, ...)
+    Configure(Box<settings::Device>),
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +80,7 @@ pub struct UplinkStatus {
     pub confirmed: bool,
     pub freq_mhz: Option<f64>,
     pub datr: Option<String>,
+    pub heard_by: Vec<HeardBy>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +149,8 @@ pub struct VirtualDevice {
     /// headroom of the downlink currently being processed, for metrics
     time_remaining: Option<i64>,
     paused: bool,
+    /// periodic uplinks generated so far, for `confirmed_every`
+    periodic_count: u64,
 }
 
 fn datarate(dr: u8) -> DR {
@@ -166,6 +172,17 @@ fn datarate(dr: u8) -> DR {
         14 => DR::_14,
         _ => DR::_15,
     }
+}
+
+fn heard_by_summary(heard_by: &[HeardBy]) -> String {
+    if heard_by.is_empty() {
+        return "no gateway".into();
+    }
+    heard_by
+        .iter()
+        .map(|h| format!("{} {} dBm", h.gateway, h.rssi))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Generate a payload according to a payload mode
@@ -192,13 +209,19 @@ impl VirtualDevice {
     pub fn new(
         label: String,
         time: Instant,
-        uplink_tx: UplinkSender,
+        gateways: Vec<(String, UplinkSender)>,
         config: settings::Device,
         metrics_sender: metrics::Sender,
+        status: SharedStatus,
     ) -> Result<(mpsc::Sender<IntermediateEvent>, SharedStatus, VirtualDevice)> {
         config.validate()?;
-        let (radio, receiver, sender) =
-            UdpRadio::new(label.clone(), time, uplink_tx, config.freq_plan);
+        let (radio, receiver, sender) = UdpRadio::new(
+            label.clone(),
+            time,
+            gateways,
+            config.max_gateways,
+            config.freq_plan,
+        );
         let credentials = &config.credentials;
         let mut device: Device<UdpRadio, LorawanCrypto, rand::rngs::OsRng, 512> = Device::new(
             Configuration::new(config.freq_plan.region),
@@ -213,7 +236,6 @@ impl VirtualDevice {
         if let Some(dr) = config.datarate {
             device.set_datarate(datarate(dr));
         }
-        let status = SharedStatus::default();
         let paused = config.paused;
 
         Ok((
@@ -232,6 +254,7 @@ impl VirtualDevice {
                 periodic_generation: 0,
                 time_remaining: None,
                 paused,
+                periodic_count: 0,
             },
         ))
     }
@@ -256,16 +279,37 @@ impl VirtualDevice {
         });
     }
 
-    fn periodic_uplink(&self) -> Uplink {
+    fn periodic_uplink(&mut self) -> Uplink {
+        self.periodic_count += 1;
         let fport = self
             .config
             .fport
             .unwrap_or_else(|| 1 + rand::random::<u8>() % 223);
+        let confirmed = self.config.confirmed
+            || self
+                .config
+                .confirmed_every
+                .is_some_and(|n| n > 0 && self.periodic_count.is_multiple_of(n as u64));
         Uplink {
             data: generate_payload(&self.config.payload),
             fport,
-            confirmed: self.config.confirmed,
+            confirmed,
             periodic: true,
+        }
+    }
+
+    /// Apply settings that don't need a new session
+    fn configure(&mut self, config: settings::Device) {
+        if config.datarate != self.config.datarate {
+            self.device
+                .set_datarate(datarate(config.datarate.unwrap_or_default()));
+        }
+        self.device.get_radio().max_gateways = config.max_gateways;
+        let restart_periodic = config.secs_between_transmits != self.config.secs_between_transmits;
+        self.config = config;
+        self.log("settings updated".into());
+        if restart_periodic && !self.paused && self.device.get_fcnt_up().is_some() {
+            self.start_periodic_uplinks();
         }
     }
 
@@ -305,6 +349,10 @@ impl VirtualDevice {
                 None
             }
             IntermediateEvent::Resume => self.resume(),
+            IntermediateEvent::Configure(config) => {
+                self.configure(*config);
+                None
+            }
             IntermediateEvent::NewSession if self.paused => None,
             IntermediateEvent::Uplink(_) if self.paused => {
                 self.log("device is paused, dropping uplink".into());
@@ -451,11 +499,15 @@ impl VirtualDevice {
                 confirmed: uplink.confirmed,
                 freq_mhz: tx.as_ref().map(|tx| tx.freq_mhz),
                 datr: tx.as_ref().map(|tx| tx.datr.clone()),
+                heard_by: tx
+                    .as_ref()
+                    .map(|tx| tx.heard_by.clone())
+                    .unwrap_or_default(),
             });
         }
         if let Some(tx) = &tx {
             self.log(format!(
-                "uplink fcnt {} fport {} {} on {} MHz {}: {}",
+                "uplink fcnt {} fport {} {} on {} MHz {}: {} (heard by {})",
                 tx.fcnt.unwrap_or_default(),
                 uplink.fport,
                 if uplink.confirmed {
@@ -465,7 +517,8 @@ impl VirtualDevice {
                 },
                 tx.freq_mhz,
                 tx.datr,
-                hex::encode_upper(&uplink.data)
+                hex::encode_upper(&uplink.data),
+                heard_by_summary(&tx.heard_by)
             ));
         }
         self.handle_response(response).await
@@ -592,7 +645,12 @@ impl VirtualDevice {
             LorawanResponse::JoinRequestSending => {
                 info!("{:8} Join Request Sending", self.label);
                 if let Some(tx) = &self.device.get_radio().last_tx {
-                    let msg = format!("join request on {} MHz {}", tx.freq_mhz, tx.datr);
+                    let msg = format!(
+                        "join request on {} MHz {} (heard by {})",
+                        tx.freq_mhz,
+                        tx.datr,
+                        heard_by_summary(&tx.heard_by)
+                    );
                     self.log(msg);
                 }
             }
