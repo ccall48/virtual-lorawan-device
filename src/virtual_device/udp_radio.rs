@@ -4,7 +4,10 @@ use crate::settings::FrequencyPlan;
 use log::{debug, warn};
 use lorawan_device::{radio, Timings};
 use semtech_udp::{Bandwidth, CodingRate, DataRate, MacAddress, SpreadingFactor};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 pub use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -34,6 +37,29 @@ pub struct TxInfo {
     pub heard_by: Vec<HeardBy>,
 }
 
+/// A gateway that can hear a device
+#[derive(Debug)]
+pub struct GatewayLink {
+    pub name: String,
+    pub sender: UplinkSender,
+    /// uplink-only gateways report a weaker signal so the network server prefers others
+    /// for downlinks
+    pub uplink_only: Arc<AtomicBool>,
+}
+
+/// Made-up signal quality (RSSI dBm, SNR dB) for a gateway hearing an uplink. Gateways
+/// that take downlinks always look better than uplink-only ones.
+fn signal(uplink_only: bool) -> (i32, f32) {
+    // random value in lo..=hi
+    let between = |lo: i32, hi: i32| lo + (rand::random::<u32>() % (hi - lo + 1) as u32) as i32;
+    let (rssi, snr_tenths) = if uplink_only {
+        (between(-120, -101), between(-120, -21))
+    } else {
+        (between(-95, -60), between(20, 100))
+    };
+    (rssi, snr_tenths as f32 / 10.0)
+}
+
 /// Pick which of `n` gateways hear an uplink: all of them, or a random 1..=max of them
 fn pick_gateways(n: usize, max: Option<u8>) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..n).collect();
@@ -55,7 +81,7 @@ fn pick_gateways(n: usize, max: Option<u8>) -> Vec<usize> {
 pub struct UdpRadio {
     label: String,
     /// Gateways that can hear this device
-    gateways: Vec<(String, UplinkSender)>,
+    gateways: Vec<GatewayLink>,
     pub max_gateways: Option<u8>,
     lorawan_sender: mpsc::Sender<IntermediateEvent>,
     time: Instant,
@@ -70,7 +96,7 @@ impl UdpRadio {
     pub fn new(
         label: String,
         time: Instant,
-        gateways: Vec<(String, UplinkSender)>,
+        gateways: Vec<GatewayLink>,
         max_gateways: Option<u8>,
         freq_plan: FrequencyPlan,
     ) -> (
@@ -115,9 +141,9 @@ impl UdpRadio {
 
     /// A gateway this device uses was renamed
     pub fn rename_gateway(&mut self, from: &str, to: &str) {
-        for (name, _) in &mut self.gateways {
-            if name == from {
-                *name = to.to_string();
+        for gateway in &mut self.gateways {
+            if gateway.name == from {
+                gateway.name = to.to_string();
             }
         }
     }
@@ -161,9 +187,8 @@ impl radio::PhyRxTx for UdpRadio {
                 for i in pick_gateways(self.gateways.len(), self.max_gateways) {
                     // each gateway hears the device at its own signal strength, so the
                     // network server can pick the best one for the downlink
-                    let rssi = -110 + (rand::random::<u32>() % 50) as i32;
-                    let snr = -20 + (rand::random::<u32>() % 121) as i32;
-                    let snr = snr as f32 / 10.0;
+                    let gateway = &self.gateways[i];
+                    let (rssi, snr) = signal(gateway.uplink_only.load(Ordering::Relaxed));
                     let rxpk = RxPkV1 {
                         chan: 0,
                         codr: get_codr(&rf),
@@ -187,8 +212,8 @@ impl radio::PhyRxTx for UdpRadio {
                         tmst,
                         packet,
                     };
-                    let (name, sender) = &self.gateways[i];
-                    match sender.try_send(frame) {
+                    let name = &gateway.name;
+                    match gateway.sender.try_send(frame) {
                         Ok(()) => heard_by.push(HeardBy {
                             gateway: name.clone(),
                             rssi,
@@ -202,7 +227,7 @@ impl radio::PhyRxTx for UdpRadio {
                     }
                 }
                 // forget gateways that have been removed
-                self.gateways.retain(|(_, sender)| !sender.is_closed());
+                self.gateways.retain(|gateway| !gateway.sender.is_closed());
 
                 // MType 010 (unconfirmed) or 100 (confirmed) data up: DevAddr and FCnt
                 // are at fixed offsets in the (unencrypted) frame header
@@ -289,5 +314,15 @@ mod tests {
         assert!(sizes[0] == 0 && sizes[1] > 0 && sizes[2] > 0);
         // max larger than the number of gateways
         assert!((1..=2).contains(&pick_gateways(2, Some(5)).len()));
+    }
+
+    #[test]
+    fn uplink_only_gateways_sound_worse() {
+        for _ in 0..500 {
+            let (rssi, snr) = super::signal(false);
+            let (weak_rssi, weak_snr) = super::signal(true);
+            assert!((-95..=-60).contains(&rssi) && (2.0..=10.0).contains(&snr));
+            assert!((-120..=-101).contains(&weak_rssi) && (-12.0..=-2.1).contains(&weak_snr));
+        }
     }
 }

@@ -3,8 +3,8 @@ use crate::gateway::GatewayHandle;
 use crate::metrics::Metrics;
 use crate::settings::{self, PacketForwarder, PayloadMode};
 use crate::virtual_device::{
-    generate_payload, mpsc, rename_gateway, DeviceStatus, IntermediateEvent, SharedStatus, Uplink,
-    VirtualDevice,
+    generate_payload, mpsc, rename_gateway, DeviceStatus, GatewayLink, IntermediateEvent,
+    SharedStatus, Uplink, VirtualDevice,
 };
 use crate::{Error, Result};
 use log::{error, info};
@@ -80,6 +80,17 @@ impl Inner {
                 return Err(Error::NotFound(format!("gateway {gateway}")));
             }
         }
+        let can_downlink = config
+            .packet_forwarder
+            .iter()
+            .chain(&config.extra_gateways)
+            .any(|gw| !self.gateways[gw].config.uplink_only);
+        if !can_downlink {
+            return Err(Error::InvalidSetting(format!(
+                "device {name} needs at least one gateway that is not uplink-only, \
+                 or it can never receive a join accept"
+            )));
+        }
         let dev_eui = config.credentials.deveui_cloned_into_buf()?;
         if let Some((other, _)) = self.devices.iter().find(|(other, d)| {
             other.as_str() != name
@@ -107,7 +118,11 @@ impl Inner {
             .packet_forwarder
             .iter()
             .chain(&config.extra_gateways)
-            .map(|gw| (gw.clone(), self.gateways[gw].uplink_tx.clone()))
+            .map(|gw| GatewayLink {
+                name: gw.clone(),
+                sender: self.gateways[gw].uplink_tx.clone(),
+                uplink_only: self.gateways[gw].uplink_only.clone(),
+            })
             .collect();
         let metrics_sender =
             metrics.get_server_sender(config.server.as_deref().unwrap_or(default_server));
@@ -171,6 +186,7 @@ pub struct GatewayView {
     pub downlinks_late: u64,
     pub devices: usize,
     pub last_error: Option<String>,
+    pub uplink_only: bool,
 }
 
 #[derive(Serialize)]
@@ -227,6 +243,7 @@ impl Manager {
         new_name: Option<String>,
         host: Option<String>,
         mac: Option<String>,
+        uplink_only: Option<bool>,
     ) -> Result<String> {
         let mut inner = self.inner.lock().await;
         let gateway = inner
@@ -243,6 +260,29 @@ impl Manager {
         }
         if let Some(mac) = mac {
             config.mac = mac;
+        }
+        if let Some(uplink_only) = uplink_only {
+            config.uplink_only = uplink_only;
+        }
+        if config.uplink_only {
+            // every device must keep a gateway it can receive downlinks through
+            let stranded: Vec<&str> = inner
+                .devices
+                .iter()
+                .filter(|(_, d)| d.gateways().any(|gw| gw == name))
+                .filter(|(_, d)| {
+                    !d.gateways()
+                        .any(|gw| gw != name && !inner.gateways[gw].config.uplink_only)
+                })
+                .map(|(n, _)| n.as_str())
+                .collect();
+            if !stranded.is_empty() {
+                return Err(Error::InvalidSetting(format!(
+                    "{} would have no gateway left for downlinks (join accepts): \
+                     give them another gateway first",
+                    stranded.join(", ")
+                )));
+            }
         }
         let mac = config.mac_cloned_into_buf()?;
         if let Some((other, _)) = inner.gateways.iter().find(|(other, gw)| {
@@ -513,6 +553,7 @@ impl Manager {
                         .filter(|d| d.gateways().any(|gw| gw == name))
                         .count(),
                     last_error: stats.last_error.clone(),
+                    uplink_only: gw.config.uplink_only,
                 }
             })
             .collect();

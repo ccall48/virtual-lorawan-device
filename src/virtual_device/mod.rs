@@ -1,4 +1,4 @@
-use crate::gateway::{Downlink, UplinkSender};
+use crate::gateway::Downlink;
 use crate::{metrics, settings, Result};
 use log::{debug, info, warn};
 use lorawan::default_crypto::DefaultFactory as LorawanCrypto;
@@ -13,8 +13,8 @@ use std::{
 };
 use tokio::time::{sleep, Duration};
 pub(crate) use udp_radio::mpsc;
-pub use udp_radio::HeardBy;
 use udp_radio::UdpRadio;
+pub use udp_radio::{GatewayLink, HeardBy};
 mod udp_radio;
 
 const MAX_PENDING_UPLINKS: usize = 16;
@@ -230,7 +230,7 @@ impl VirtualDevice {
     pub fn new(
         label: String,
         time: Instant,
-        gateways: Vec<(String, UplinkSender)>,
+        gateways: Vec<GatewayLink>,
         config: settings::Device,
         metrics_sender: metrics::Sender,
         status: SharedStatus,

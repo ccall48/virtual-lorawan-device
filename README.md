@@ -172,6 +172,37 @@ max_gateways = 2   # optional: each uplink is heard by a random 1 or 2 of the th
 The `default` packet forwarder from `default.toml` is dropped when other packet forwarders are defined, unless
 a device uses it.
 
+#### Several Helium hotspots: uplink-only gateways
+
+A Helium hotspot's `gateway-rs` sends **all** of its downlinks to the newest packet forwarder that asked it for
+downlinks (with a `PULL_DATA`). So a virtual gateway connected to a hotspot takes over that hotspot's downlinks,
+including those meant for the hotspot's real devices.
+
+To have several hotspots hear your virtual devices while only one gateway handles downlinks, mark the extra
+ones `uplink_only`:
+
+```toml
+[packet_forwarder.main]          # the hotspot the devices join through
+mac = "0807060504030201"
+host = "localhost:1680"
+
+[packet_forwarder.hotspot2]
+mac = "AA00000000000002"
+host = "192.168.1.102:1680"
+uplink_only = true               # never asks for downlinks, so hotspot2 keeps its own
+
+[device.one]
+packet_forwarder = "main"
+extra_gateways = ["hotspot2"]
+```
+
+An uplink-only gateway only sends uplinks and stats packets. It also reports a weaker signal than the other
+gateways, so the network server should send downlinks such as join accepts through a gateway that can deliver
+them. Every device needs at least one gateway that is not uplink-only.
+
+If a hotspot's downlinks were already taken over (because a virtual gateway asked for them earlier), restart
+`gateway-rs` on that hotspot once after switching the gateway to uplink-only.
+
 ## Web UI
 
 A web UI is served on [http://127.0.0.1:8180](http://127.0.0.1:8180) by default. From it you can:
@@ -210,8 +241,8 @@ The UI is built on a small JSON API (requests with a body must use `Content-Type
 |---|---|---|
 | `GET` | `/api/state` | |
 | `GET` | `/api/config.toml` | |
-| `POST` | `/api/gateways` | `{"name": "gw2", "host": "127.0.0.1:1700", "mac": "optional 16 hex chars"}` |
-| `PUT` | `/api/gateways/{name}` | `{"name": "tower-2", "host": "10.0.0.5:1700", "mac": "..."}` (all optional): rename, move to another server or change MAC while running |
+| `POST` | `/api/gateways` | `{"name": "gw2", "host": "127.0.0.1:1700", "mac": "optional 16 hex chars", "uplink_only": false}` |
+| `PUT` | `/api/gateways/{name}` | `{"name": "tower-2", "host": "10.0.0.5:1700", "mac": "...", "uplink_only": true}` (all optional): rename, move to another server, change MAC or mode while running |
 | `DELETE` | `/api/gateways/{name}` | also removes the devices whose main gateway it is |
 | `POST` | `/api/devices` | `{"name": "sensor1", "gateways": ["gw2", "gw3"], "max_gateways": 1, "freq_plan": "AU915_1", "dev_eui": "...", "app_eui": "...", "app_key": "...", "payload": "lpp", "fport": 2, "confirmed": false, "confirmed_every": 10, "secs_between_transmits": 60, "datarate": 2, "paused": false}` (all but `name` optional; the first gateway is the main one) |
 | `PUT` | `/api/devices/{name}` | same fields as adding, except `name` and `paused`; only for paused devices. Fields left out are unchanged, `null` clears `datarate`, `fport`, `confirmed_every` or `max_gateways`. Returns `{"restarted": true}` if the device will rejoin |

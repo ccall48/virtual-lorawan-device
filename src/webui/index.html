@@ -114,7 +114,7 @@
   <section>
     <h2>Gateways <span class="count" id="gw-count"></span></h2>
     <div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Status</th><th>MAC</th><th>Host</th><th>Devices</th><th>Uplinks</th><th>Downlinks</th><th>Late</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Status</th><th>Mode</th><th>MAC</th><th>Host</th><th>Devices</th><th>Uplinks</th><th>Downlinks</th><th>Late</th><th></th></tr></thead>
       <tbody id="gateways"></tbody>
     </table></div>
     <div class="empty" id="gw-empty" hidden>No gateways. Add one below to connect to a network server.</div>
@@ -125,6 +125,7 @@
         <label>Server address<input name="address" required placeholder="127.0.0.1"></label>
         <label>UDP port<input name="port" class="num" type="number" min="1" max="65535" required value="1700"></label>
         <label>Gateway EUI / MAC (blank = random)<input name="mac" class="mono" placeholder="0807060504030201" pattern="[0-9A-Fa-f]{16}"></label>
+        <label class="check" title="Only send uplinks: never ask this server for downlinks. Use it for extra Helium hotspots, so they keep their own downlinks."><input type="checkbox" name="uplink_only"> Uplink only</label>
         <button class="primary">Add gateway</button>
       </div>
     </form>
@@ -169,6 +170,8 @@
       <label style="flex:0 0 11ch">UDP port<input name="port" type="number" min="1" max="65535" required></label>
     </div>
     <label>Gateway EUI / MAC<span class="with-btn"><input name="mac" class="mono" required pattern="[0-9A-Fa-f]{16}" style="flex:1"><button type="button" class="icon" data-gen="mac:8" title="Generate random" aria-label="Generate random MAC"><span data-icon="shuffle"></span></button></span></label>
+    <label class="check"><input type="checkbox" name="uplink_only"> Uplink only: never ask this server for downlinks</label>
+    <div class="hint">Use uplink only for extra Helium hotspots: a hotspot sends all its downlinks to the newest packet forwarder that asks for them, so a gateway that asks takes over the hotspot's own downlinks. Uplink-only gateways also report a weaker signal, so the network server sends downlinks (join accepts) through another gateway. After switching an existing gateway to uplink only, restart gateway-rs on that hotspot once.</div>
     <div class="hint">The gateway keeps running and reconnects straight away. Devices using it follow a rename. Register a new MAC on your network server.</div>
     <div class="form-error" data-role="error" hidden></div>
     <div class="buttons"><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
@@ -246,6 +249,8 @@ function ago(unix) {
 const clock = (unix) => new Date(unix * 1000).toLocaleTimeString();
 const short = (hex, n = 16) => hex && hex.length > n ? hex.slice(0, n) + "…" : hex;
 const deviceGateways = (d) => [d.gateway, ...(d.config.extra_gateways || [])];
+const isUplinkOnly = (name) => !!state.gateways.find((g) => g.name === name)?.uplink_only;
+const gatewayLabel = (name) => name + (isUplinkOnly(name) ? " (uplink only)" : "");
 
 // "AU915_0" -> "AU915_0 · sub-band 1 · 915.2–916.6 MHz"
 function planLabel(p) {
@@ -271,7 +276,9 @@ function renderGateways() {
       ? `<span class="badge ok">connected</span>`
       : `<span class="badge bad" title="${esc(g.last_error || "no PULL_ACK from server")}">no ack</span>`;
     return `<tr>
-      <td><b>${esc(g.name)}</b></td><td>${status}</td><td class="mono">${esc(g.mac)}</td>
+      <td><b>${esc(g.name)}</b></td><td>${status}</td>
+      <td>${g.uplink_only ? `<span class="badge off" title="Never asks for downlinks">uplink only</span>` : `<span class="muted">up + down</span>`}</td>
+      <td class="mono">${esc(g.mac)}</td>
       <td class="mono">${esc(g.host)}</td><td>${g.devices}</td><td>${g.uplinks}</td><td>${g.downlinks}</td>
       <td>${g.downlinks_late || ""}</td>
       <td class="actions"><span class="icons">
@@ -322,7 +329,7 @@ function renderDevices() {
         <dt>AppEUI</dt><dd class="mono">${esc(c.credentials.app_eui)}</dd>
         <dt>AppKey</dt><dd class="mono">${esc(c.credentials.app_key)}</dd>
         <dt>Frequency plan</dt><dd>${esc(planLabel(c.freq_plan))}</dd>
-        <dt>Gateways</dt><dd>${esc(gws.join(", "))}${gws.length > 1 ? (c.max_gateways ? `, random 1–${c.max_gateways} per uplink` : ", all hear every uplink") : ""}</dd>
+        <dt>Gateways</dt><dd>${esc(gws.map(gatewayLabel).join(", "))}${gws.length > 1 ? (c.max_gateways ? `, random 1–${c.max_gateways} per uplink` : ", all hear every uplink") : ""}</dd>
         <dt>Payload</dt><dd>${esc(c.payload)}${c.fport ? `, fport ${c.fport}` : ", random fport"}, ${confirmed}</dd>
         <dt>Interval</dt><dd>${c.secs_between_transmits ? `every ${c.secs_between_transmits}s` : "manual only"}</dd>
         <dt>Last uplink</dt><dd>${up ? `${up.freq_mhz ?? "?"} MHz ${esc(up.datr ?? "")}, fcnt ${up.fcnt ?? "?"}, <span class="mono">${esc(up.payload)}</span>` : "—"}</dd>
@@ -402,10 +409,11 @@ function renderDatarates(form) {
 function renderGatewaySelect(form) {
   const sel = form.elements.gateway;
   const names = state.gateways.map((g) => g.name);
-  if (sel.dataset.names !== names.join(",")) {
+  const key = state.gateways.map((g) => g.name + (g.uplink_only ? "*" : "")).join(",");
+  if (sel.dataset.names !== key) {
     const current = sel.value;
-    sel.innerHTML = names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
-    sel.dataset.names = names.join(",");
+    sel.innerHTML = names.map((n) => `<option value="${esc(n)}">${esc(gatewayLabel(n))}</option>`).join("");
+    sel.dataset.names = key;
     if (names.includes(current)) sel.value = current;
     renderExtraGateways(form);
   }
@@ -417,7 +425,7 @@ function renderExtraGateways(form, checked) {
   const main = form.elements.gateway.value;
   const others = state.gateways.map((g) => g.name).filter((n) => n !== main);
   box.innerHTML = others.length
-    ? others.map((n) => `<label class="check"><input type="checkbox" name="extra_gateway" value="${esc(n)}"${checked.includes(n) ? " checked" : ""}> ${esc(n)}</label>`).join("")
+    ? others.map((n) => `<label class="check"><input type="checkbox" name="extra_gateway" value="${esc(n)}"${checked.includes(n) ? " checked" : ""}> ${esc(gatewayLabel(n))}</label>`).join("")
     : `<span class="muted">no other gateways</span>`;
 }
 
@@ -503,7 +511,7 @@ $("#add-gateway").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const f = new FormData(ev.target);
   act(async () => {
-    await api("POST", "/api/gateways", { name: f.get("name"), host: joinHost(f.get("address"), f.get("port")), mac: f.get("mac") });
+    await api("POST", "/api/gateways", { name: f.get("name"), host: joinHost(f.get("address"), f.get("port")), mac: f.get("mac"), uplink_only: f.get("uplink_only") === "on" });
     ev.target.reset();
   }, `Gateway ${f.get("name")} added`);
 });
@@ -518,6 +526,7 @@ function openGatewayEdit(name) {
   form.elements.address.value = address;
   form.elements.port.value = port;
   form.elements.mac.value = g.mac;
+  form.elements.uplink_only.checked = !!g.uplink_only;
   $('[data-role="error"]', form).hidden = true;
   $("#gateway-dialog").showModal();
 }
@@ -533,6 +542,7 @@ $("#gateway-form").addEventListener("submit", (ev) => {
   const error = $('[data-role="error"]', form);
   api("PUT", `/api/gateways/${encodeURIComponent(name)}`, {
     name: el.name.value, host: joinHost(el.address.value, el.port.value), mac: el.mac.value,
+    uplink_only: el.uplink_only.checked,
   }).then((res) => {
     $("#gateway-dialog").close();
     toast(res.name !== name ? `Gateway ${name} renamed to ${res.name}` : `Gateway ${name} saved`);

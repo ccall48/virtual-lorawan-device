@@ -8,7 +8,10 @@ use log::{debug, info, warn};
 use semtech_udp::{pull_data, push_data, tx_ack, Down, MacAddress, Packet, SerializablePacket, Up};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle, time};
@@ -62,6 +65,8 @@ pub struct GatewayHandle {
     pub uplink_tx: UplinkSender,
     pub devices: DeviceRegistry,
     pub stats: Arc<Mutex<GatewayStats>>,
+    /// See `PacketForwarder::uplink_only`; shared with the gateway task and device radios
+    pub uplink_only: Arc<AtomicBool>,
     control: mpsc::Sender<Reconnect>,
     task: JoinHandle<()>,
 }
@@ -119,7 +124,9 @@ impl GatewayHandle {
         let (uplink_tx, uplink_rx) = mpsc::channel(100);
         let devices = DeviceRegistry::default();
         let stats = Arc::new(Mutex::new(GatewayStats::default()));
+        let uplink_only = Arc::new(AtomicBool::new(config.uplink_only));
         let runtime = Runtime {
+            uplink_only: uplink_only.clone(),
             label,
             mac,
             socket,
@@ -136,6 +143,7 @@ impl GatewayHandle {
             uplink_tx,
             devices,
             stats,
+            uplink_only,
             control,
             task,
         })
@@ -151,6 +159,8 @@ impl GatewayHandle {
             config.host,
             socket.local_addr()?
         );
+        self.uplink_only
+            .store(config.uplink_only, Ordering::Relaxed);
         self.control
             .send(Reconnect { label, mac, socket })
             .await
@@ -170,6 +180,7 @@ struct Runtime {
     buf: Vec<u8>,
     /// (received at, tmst, device) of recent uplinks
     recent_uplinks: VecDeque<(Instant, u32, String)>,
+    uplink_only: Arc<AtomicBool>,
 }
 
 impl Runtime {
@@ -190,7 +201,14 @@ impl Runtime {
                         warn!("Gateway {} lost connection (no PULL_ACK)", self.label);
                     }
                     was_connected = connected;
-                    self.send(Up::PullData(pull_data::Packet::new(rand::random()))).await;
+                    if self.uplink_only.load(Ordering::Relaxed) {
+                        // a stat packet gets a PUSH_ACK (so we know the server is there)
+                        // without registering us for the server's downlinks
+                        let stat = self.stat();
+                        self.send(Up::PushData(push_data::Packet::from_stat(self.mac, stat))).await;
+                    } else {
+                        self.send(Up::PullData(pull_data::Packet::new(rand::random()))).await;
+                    }
                 }
                 _ = stat.tick() => {
                     let stat = self.stat();

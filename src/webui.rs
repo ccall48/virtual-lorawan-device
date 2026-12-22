@@ -41,6 +41,8 @@ struct AddGateway {
     host: String,
     #[serde(default)]
     mac: Option<String>,
+    #[serde(default)]
+    uplink_only: bool,
 }
 
 /// Changes to a gateway; fields that are left out keep their current value
@@ -52,6 +54,8 @@ struct EditGateway {
     host: Option<String>,
     #[serde(default)]
     mac: Option<String>,
+    #[serde(default)]
+    uplink_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -370,7 +374,14 @@ async fn add_gateway(manager: &Manager, gw: AddGateway) -> Result<Response<Body>
     }
     let mac = non_empty(gw.mac).unwrap_or_else(|| hex::encode_upper(rand::random::<[u8; 8]>()));
     manager
-        .add_gateway(name.clone(), PacketForwarder { mac, host })
+        .add_gateway(
+            name.clone(),
+            PacketForwarder {
+                mac,
+                host,
+                uplink_only: gw.uplink_only,
+            },
+        )
         .await?;
     json(&serde_json::json!({ "name": name }))
 }
@@ -381,7 +392,13 @@ async fn edit_gateway(manager: &Manager, name: &str, edit: EditGateway) -> Resul
         None => None,
     };
     let new_name = manager
-        .update_gateway(name, new_name, non_empty(edit.host), non_empty(edit.mac))
+        .update_gateway(
+            name,
+            new_name,
+            non_empty(edit.host),
+            non_empty(edit.mac),
+            edit.uplink_only,
+        )
         .await?;
     json(&serde_json::json!({ "name": new_name }))
 }

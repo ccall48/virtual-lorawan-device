@@ -448,6 +448,13 @@ impl Credentials {
 pub struct PacketForwarder {
     pub mac: String,
     pub host: String,
+    /// Only deliver uplinks: never ask the server for downlinks (no PULL_DATA). A Helium
+    /// hotspot (gateway-rs) sends all its downlinks to the newest packet forwarder that
+    /// asked for them, so this lets a virtual gateway feed uplinks to a hotspot without
+    /// taking over the hotspot's own downlinks. It also reports a weaker signal, so the
+    /// network server should pick another gateway for downlinks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uplink_only: bool,
 }
 
 impl PacketForwarder {
