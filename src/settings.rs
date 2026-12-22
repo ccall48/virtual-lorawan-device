@@ -99,6 +99,9 @@ pub struct Device {
     /// otherwise by all of them
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_gateways: Option<u8>,
+    /// Class C: also receive downlinks between uplinks, on the RX2 frequency
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub class_c: bool,
     /// Start paused: no joins or uplinks until resumed from the web UI
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
@@ -204,6 +207,21 @@ impl FrequencyPlan {
             self.region,
             lorawan_device::Region::US915 | lorawan_device::Region::AU915
         )
+    }
+
+    /// Whether this is the region's default RX2 frequency, where Class C devices listen
+    pub fn is_rx2(&self, freq_mhz: f64) -> bool {
+        let rx2 = match self.region {
+            lorawan_device::Region::US915 | lorawan_device::Region::AU915 => 923.3,
+            lorawan_device::Region::EU868 => 869.525,
+            lorawan_device::Region::EU433 => 434.665,
+            lorawan_device::Region::IN865 => 866.55,
+            lorawan_device::Region::AS923_1 => 923.2,
+            lorawan_device::Region::AS923_2 => 921.4,
+            lorawan_device::Region::AS923_3 => 916.6,
+            lorawan_device::Region::AS923_4 => 917.3,
+        };
+        (freq_mhz - rx2).abs() < 0.001
     }
 
     /// Highest uplink datarate the device stack can transmit at in this region
@@ -601,6 +619,16 @@ mod tests {
     }
 
     #[test]
+    fn class_c_listens_on_rx2() {
+        let au915: FrequencyPlan = "AU915_1".parse().unwrap();
+        assert!(au915.is_rx2(923.3));
+        assert!(!au915.is_rx2(923.9));
+        let eu868: FrequencyPlan = "EU868".parse().unwrap();
+        assert!(eu868.is_rx2(869.525));
+        assert!(!eu868.is_rx2(868.1));
+    }
+
+    #[test]
     fn device_settings_accept_region_alias_and_serialize_to_toml() {
         let toml_str = r#"
             region = "EU868"
@@ -614,6 +642,7 @@ mod tests {
         assert_eq!(device.freq_plan.region, lorawan_device::Region::EU868);
         assert_eq!(device.payload, PayloadMode::CayenneLpp);
         assert!(device.confirmed);
+        assert!(!device.class_c);
         let out = toml::to_string(&device).unwrap();
         assert!(out.contains("freq_plan = \"EU868\""));
         let back: Device = toml::from_str(&out).unwrap();

@@ -329,6 +329,7 @@ function renderDevices() {
         <dt>AppEUI</dt><dd class="mono">${esc(c.credentials.app_eui)}</dd>
         <dt>AppKey</dt><dd class="mono">${esc(c.credentials.app_key)}</dd>
         <dt>Frequency plan</dt><dd>${esc(planLabel(c.freq_plan))}</dd>
+        <dt>Class</dt><dd>${c.class_c ? "C (always listening)" : "A"}</dd>
         <dt>Gateways</dt><dd>${esc(gws.map(gatewayLabel).join(", "))}${gws.length > 1 ? (c.max_gateways ? `, random 1–${c.max_gateways} per uplink` : ", all hear every uplink") : ""}</dd>
         <dt>Payload</dt><dd>${esc(c.payload)}${c.fport ? `, fport ${c.fport}` : ", random fport"}, ${confirmed}</dd>
         <dt>Interval</dt><dd>${c.secs_between_transmits ? `every ${c.secs_between_transmits}s` : "manual only"}</dd>
@@ -366,6 +367,7 @@ function deviceFieldsHTML(mode) {
     <label>FPort (blank = random)<input name="fport" class="num" type="number" min="1" max="223"></label>
     <label class="check"><input type="checkbox" name="confirmed"> All uplinks confirmed</label>
     <label title="Like devices that confirm now and then to check their link">Confirm every Nth uplink<input name="confirmed_every" class="num" type="number" min="1" placeholder="off"></label>
+    <label class="check" title="Also receives downlinks between uplinks, on the RX2 frequency"><input type="checkbox" name="class_c"> Class C (always listening)</label>
     ${mode === "add" ? `<label class="check"><input type="checkbox" name="paused"> Start paused</label><button class="primary">Add device</button>` : ""}
   </div>`;
 }
@@ -384,7 +386,7 @@ for (const form of $$(".device-form")) {
   form.elements.confirmed.addEventListener("change", () => syncConfirmed(form));
 }
 $("#edit-form").insertAdjacentHTML("beforeend", `
-  <div class="hint">Interval, payload, FPort, datarate and confirmation changes apply straight away. Changing the frequency plan, keys or gateways restarts the device: it joins again when you resume it.</div>
+  <div class="hint">Interval, payload, FPort, datarate, class and confirmation changes apply straight away. Changing the frequency plan, keys or gateways restarts the device: it joins again when you resume it.</div>
   <div class="form-error" data-role="error" hidden></div>
   <div class="buttons"><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>`);
 
@@ -467,6 +469,7 @@ function readDeviceForm(form) {
     fport: num("fport"),
     confirmed: f.get("confirmed") === "on",
     confirmed_every: f.get("confirmed") === "on" ? null : num("confirmed_every"),
+    class_c: f.get("class_c") === "on",
   };
 }
 
@@ -648,6 +651,7 @@ function openEdit(name) {
   el.fport.value = c.fport ?? "";
   el.confirmed.checked = !!c.confirmed;
   el.confirmed_every.value = c.confirmed_every ?? "";
+  el.class_c.checked = !!c.class_c;
   syncConfirmed(form);
   $('[data-role="error"]', form).hidden = true;
   $("#edit-dialog").showModal();

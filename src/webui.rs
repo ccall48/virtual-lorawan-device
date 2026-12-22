@@ -92,6 +92,8 @@ struct AddDevice {
     #[serde(default)]
     server: Option<String>,
     #[serde(default)]
+    class_c: bool,
+    #[serde(default)]
     paused: bool,
 }
 
@@ -125,6 +127,8 @@ struct EditDevice {
     confirmed: Option<bool>,
     #[serde(default, deserialize_with = "nullable")]
     confirmed_every: Option<Option<u32>>,
+    #[serde(default)]
+    class_c: Option<bool>,
 }
 
 /// Tell a field that is `null` (Some(None)) apart from one that is missing (None)
@@ -189,6 +193,9 @@ impl EditDevice {
         }
         if let Some(every) = self.confirmed_every {
             device.confirmed_every = every;
+        }
+        if let Some(class_c) = self.class_c {
+            device.class_c = class_c;
         }
         Ok(())
     }
@@ -255,6 +262,7 @@ impl AddDevice {
             packet_forwarder,
             extra_gateways,
             max_gateways: self.max_gateways,
+            class_c: self.class_c,
             paused: self.paused,
             credentials: Credentials {
                 dev_eui: non_empty(self.dev_eui).unwrap_or(random.dev_eui),

@@ -117,8 +117,19 @@ Keep payloads within the maximum size for the datarate (e.g. 11 bytes at US915 D
 | `packet_forwarder` | `default` | the device's main virtual gateway |
 | `extra_gateways` | none | more gateways that also hear the device, e.g. `["gw2", "gw3"]` |
 | `max_gateways` | all | each uplink is heard by a random 1 to N of the device's gateways |
+| `class_c` | `false` | Class C: also receive downlinks between uplinks, see below |
 | `server` | `default_server` | Prometheus label |
 | `paused` | `false` | start paused: the device sends nothing until it is resumed in the web UI |
+
+#### Class C devices
+
+With `class_c = true` a device also accepts downlinks sent for immediate transmission, at any time after it has
+joined. It listens on the region's default RX2 frequency (e.g. 923.3 MHz for AU915); the datarate is not checked. Set
+the device to Class C on the network server too.
+
+A confirmed downlink is acknowledged on the device's next uplink, so keep `secs_between_transmits` shorter than the
+network server's Class C timeout. MAC commands in these downlinks are ignored, and they are not counted in the
+Prometheus metrics.
 
 ### A more complicated configuration
 
@@ -245,7 +256,7 @@ The UI is built on a small JSON API (requests with a body must use `Content-Type
 | `POST` | `/api/gateways` | `{"name": "gw2", "host": "127.0.0.1:1700", "mac": "optional 16 hex chars", "uplink_only": false}` |
 | `PUT` | `/api/gateways/{name}` | `{"name": "tower-2", "host": "10.0.0.5:1700", "mac": "...", "uplink_only": true}` (all optional): rename, move to another server, change MAC or mode while running |
 | `DELETE` | `/api/gateways/{name}` | also removes the devices whose main gateway it is |
-| `POST` | `/api/devices` | `{"name": "sensor1", "gateways": ["gw2", "gw3"], "max_gateways": 1, "freq_plan": "AU915_1", "dev_eui": "...", "app_eui": "...", "app_key": "...", "payload": "lpp", "fport": 2, "confirmed": false, "confirmed_every": 10, "secs_between_transmits": 60, "datarate": 2, "paused": false}` (all but `name` optional; the first gateway is the main one) |
+| `POST` | `/api/devices` | `{"name": "sensor1", "gateways": ["gw2", "gw3"], "max_gateways": 1, "freq_plan": "AU915_1", "dev_eui": "...", "app_eui": "...", "app_key": "...", "payload": "lpp", "fport": 2, "confirmed": false, "confirmed_every": 10, "secs_between_transmits": 60, "datarate": 2, "class_c": false, "paused": false}` (all but `name` optional; the first gateway is the main one) |
 | `PUT` | `/api/devices/{name}` | same fields as adding, except `name` and `paused`; only for paused devices. Fields left out are unchanged, `null` clears `datarate`, `fport`, `confirmed_every` or `max_gateways`. Returns `{"restarted": true}` if the device will rejoin |
 | `DELETE` | `/api/devices/{name}` | |
 | `POST` | `/api/devices/{name}/uplink` | `{"payload": "DEADBEEF", "fport": 10, "confirmed": true}` (all optional) |

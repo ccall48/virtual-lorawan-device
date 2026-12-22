@@ -1,4 +1,4 @@
-use super::IntermediateEvent;
+use super::{class_c, IntermediateEvent};
 use crate::gateway::{Downlink, UplinkFrame, UplinkSender};
 use crate::settings::FrequencyPlan;
 use log::{debug, warn};
@@ -34,6 +34,10 @@ pub struct TxInfo {
     /// DevAddr and FCnt, if the frame was a data uplink
     pub dev_addr: Option<u32>,
     pub fcnt: Option<u16>,
+    /// DevNonce as sent, if the frame was a join request
+    pub dev_nonce: Option<[u8; 2]>,
+    /// Whether the frame acknowledged a Class C downlink
+    pub acked: bool,
     pub heard_by: Vec<HeardBy>,
 }
 
@@ -109,6 +113,8 @@ pub struct UdpRadio {
     rx_buffer: [u8; 512],
     pos: usize,
     pub last_tx: Option<TxInfo>,
+    /// Acknowledgement of a Class C downlink to add to the next uplink
+    pub ack: Option<class_c::Ack>,
 }
 
 impl UdpRadio {
@@ -136,6 +142,7 @@ impl UdpRadio {
                 rx_buffer: [0; 512],
                 pos: 0,
                 last_tx: None,
+                ack: None,
             },
             lorawan_receiver,
             lorawan_sender,
@@ -194,6 +201,8 @@ impl radio::PhyRxTx for UdpRadio {
         use semtech_udp::push_data::*;
         match event {
             radio::Event::TxRequest(tx_config, buffer) => {
+                let mut buffer = buffer.to_vec();
+                let acked = self.ack.take().is_some_and(|ack| ack.apply(&mut buffer));
                 let tmst = self.time.elapsed().as_micros() as u32;
                 let rf = tx_config.rf;
                 let freq_hz = self.freq_plan.remap_uplink_frequency(rf.frequency);
@@ -219,7 +228,7 @@ impl radio::PhyRxTx for UdpRadio {
                     let rxpk = RxPkV1 {
                         chan: 0,
                         codr: get_codr(&rf),
-                        data: buffer.to_vec(),
+                        data: buffer.clone(),
                         datr: datr.clone(),
                         freq,
                         lsnr: snr,
@@ -265,6 +274,9 @@ impl radio::PhyRxTx for UdpRadio {
                     dev_addr: is_data_up
                         .then(|| u32::from_le_bytes([buffer[1], buffer[2], buffer[3], buffer[4]])),
                     fcnt: is_data_up.then(|| u16::from_le_bytes([buffer[6], buffer[7]])),
+                    dev_nonce: (is_join_request && buffer.len() == 23)
+                        .then(|| [buffer[17], buffer[18]]),
+                    acked,
                     heard_by,
                 });
 

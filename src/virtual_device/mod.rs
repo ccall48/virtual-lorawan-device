@@ -15,6 +15,7 @@ use tokio::time::{sleep, Duration};
 pub(crate) use udp_radio::mpsc;
 use udp_radio::UdpRadio;
 pub use udp_radio::{GatewayLink, HeardBy};
+mod class_c;
 mod udp_radio;
 
 const MAX_PENDING_UPLINKS: usize = 16;
@@ -156,6 +157,8 @@ pub struct VirtualDevice {
     paused: bool,
     /// periodic uplinks generated so far, for `confirmed_every`
     periodic_count: u64,
+    /// The current session, for downlinks the Class A stack does not take
+    session: Option<class_c::Session>,
 }
 
 fn datarate(dr: u8) -> DR {
@@ -276,6 +279,7 @@ impl VirtualDevice {
                 time_remaining: None,
                 paused,
                 periodic_count: 0,
+                session: None,
             },
         ))
     }
@@ -413,10 +417,18 @@ impl VirtualDevice {
             // at this level, the RadioEvent is being delivered in the appropriate window
             IntermediateEvent::RadioEvent(frame, time_remaining) => {
                 self.time_remaining = Some(time_remaining as i64);
-                Some(
+                let response =
                     self.device
-                        .handle_event(LorawanEvent::RadioEvent(radio::Event::PhyEvent(frame))),
-                )
+                        .handle_event(LorawanEvent::RadioEvent(radio::Event::PhyEvent(
+                            frame.clone(),
+                        )));
+                match &response {
+                    Ok(LorawanResponse::JoinSuccess) => self.start_session(&frame),
+                    // outside the Class A receive windows
+                    Err(_) => self.receive_class_c(&frame),
+                    _ => (),
+                }
+                Some(response)
             }
         };
         if let Some(response) = response {
@@ -425,6 +437,74 @@ impl VirtualDevice {
         self.send_pending().await?;
         self.update_status();
         Ok(())
+    }
+
+    /// Keep our own copy of the session the stack has just joined
+    fn start_session(&mut self, accept: &Downlink) {
+        let dev_nonce = self
+            .device
+            .get_radio()
+            .last_tx
+            .as_ref()
+            .and_then(|tx| tx.dev_nonce);
+        let app_key = self.config.credentials.appkey_cloned_into_buf().ok();
+        self.session = dev_nonce
+            .zip(app_key)
+            .and_then(|(nonce, key)| class_c::Session::from_join_accept(&accept.data, nonce, key));
+        if self.session.is_none() {
+            warn!("{:8} no session for Class C downlinks", self.label);
+        }
+    }
+
+    /// Class C devices listen on the RX2 frequency whenever they are not otherwise busy
+    fn receive_class_c(&mut self, frame: &Downlink) {
+        let joined = self.device.get_fcnt_up().is_some();
+        if !self.config.class_c || !joined || !self.config.freq_plan.is_rx2(frame.freq) {
+            return;
+        }
+        // frames for other devices are ignored silently
+        let Some(received) = self.session.as_mut().and_then(|s| s.receive(&frame.data)) else {
+            return;
+        };
+        info!(
+            "{:8} Class C downlink received with fcnt = {}{}",
+            self.label,
+            received.fcnt,
+            if received.confirmed {
+                ", will acknowledge on the next uplink"
+            } else {
+                ""
+            }
+        );
+        self.record_downlink(
+            if received.confirmed {
+                "Class C confirmed downlink"
+            } else {
+                "Class C downlink"
+            },
+            received.fcnt,
+            received.fport,
+            received.payload.map(hex::encode_upper),
+        );
+    }
+
+    /// Show a downlink in the log and status
+    fn record_downlink(&self, kind: &str, fcnt: u32, fport: Option<u8>, payload: Option<String>) {
+        self.log(format!(
+            "{kind} fcnt {fcnt}{}",
+            match (&fport, &payload) {
+                (Some(port), Some(p)) => format!(" fport {port}: {p}"),
+                _ => " (ack/mac only)".to_string(),
+            }
+        ));
+        let mut status = self.status.lock().unwrap();
+        status.downlinks += 1;
+        status.last_downlink = Some(DownlinkStatus {
+            at: unix_now(),
+            fcnt,
+            fport,
+            payload,
+        });
     }
 
     fn pause(&mut self) {
@@ -530,10 +610,16 @@ impl VirtualDevice {
                 "unconfirmed"
             }
         );
+        let fcnt_up = self.device.get_fcnt_up().unwrap_or_default();
+        self.device.get_radio().ack = self.session.as_ref().and_then(|s| s.ack(fcnt_up));
         let response = self
             .device
             .send(&uplink.data, uplink.fport, uplink.confirmed);
         let tx = self.device.get_radio().last_tx.clone();
+        let acked = tx.as_ref().is_some_and(|tx| tx.acked);
+        if let Some(session) = self.session.as_mut().filter(|_| acked) {
+            session.ack_due = false;
+        }
         {
             let mut status = self.status.lock().unwrap();
             status.uplinks += 1;
@@ -553,7 +639,7 @@ impl VirtualDevice {
         }
         if let Some(tx) = &tx {
             self.log(format!(
-                "uplink fcnt {} fport {} {} on {} MHz {}: {} (heard by {})",
+                "uplink fcnt {} fport {} {}{} on {} MHz {}: {} (heard by {})",
                 tx.fcnt.unwrap_or_default(),
                 uplink.fport,
                 if uplink.confirmed {
@@ -561,6 +647,7 @@ impl VirtualDevice {
                 } else {
                     "unconfirmed"
                 },
+                if acked { " with ACK" } else { "" },
                 tx.freq_mhz,
                 tx.datr,
                 hex::encode_upper(&uplink.data),
@@ -607,6 +694,9 @@ impl VirtualDevice {
                 debug!("{:8} ready to send", self.label)
             }
             LorawanResponse::DownlinkReceived(fcnt_down) => {
+                if let Some(session) = &mut self.session {
+                    session.heard(fcnt_down);
+                }
                 if let Some(time_remaining) = self.time_remaining.take() {
                     self.metrics_sender
                         .send(metrics::Message::DataSuccess(time_remaining))
@@ -630,21 +720,7 @@ impl VirtualDevice {
                     }
                     None => (None, None),
                 };
-                self.log(format!(
-                    "downlink fcnt {fcnt_down}{}",
-                    match (&fport, &payload) {
-                        (Some(port), Some(p)) => format!(" fport {port}: {p}"),
-                        _ => " (ack/mac only)".to_string(),
-                    }
-                ));
-                let mut status = self.status.lock().unwrap();
-                status.downlinks += 1;
-                status.last_downlink = Some(DownlinkStatus {
-                    at: unix_now(),
-                    fcnt: fcnt_down,
-                    fport,
-                    payload,
-                });
+                self.record_downlink("downlink", fcnt_down, fport, payload);
             }
             LorawanResponse::NoAck => {
                 self.metrics_sender.send(metrics::Message::DataFail).await?;
