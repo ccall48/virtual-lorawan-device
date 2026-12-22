@@ -385,8 +385,9 @@ impl VirtualDevice {
                 None
             }
             IntermediateEvent::NewSession => Some(self.start_join()),
-            IntermediateEvent::RetryJoin(generation) => (generation == self.join_generation)
-                .then(|| self.device.handle_event(LorawanEvent::NewSessionRequest)),
+            IntermediateEvent::RetryJoin(generation) => {
+                (generation == self.join_generation).then(|| self.send_join_request())
+            }
             IntermediateEvent::Timeout(id) => self
                 .device
                 .get_radio()
@@ -482,7 +483,26 @@ impl VirtualDevice {
         self.join_generation += 1;
         self.periodic_generation += 1;
         self.status.lock().unwrap().state = "joining";
-        self.device.handle_event(LorawanEvent::NewSessionRequest)
+        self.send_join_request()
+    }
+
+    /// Send a join request and log where it went (the stack answers with a timeout
+    /// request for the receive window, not `JoinRequestSending`)
+    fn send_join_request(
+        &mut self,
+    ) -> std::result::Result<LorawanResponse, lorawan_device::Error<udp_radio::Error>> {
+        let response = self.device.handle_event(LorawanEvent::NewSessionRequest);
+        if let Some(tx) = &self.device.get_radio().last_tx {
+            let msg = format!(
+                "join request on {} MHz {} (heard by {})",
+                tx.freq_mhz,
+                tx.datr,
+                heard_by_summary(&tx.heard_by)
+            );
+            info!("{:8} {msg}", self.label);
+            self.log(msg);
+        }
+        response
     }
 
     /// Send the next queued uplink if the stack is idle
@@ -669,16 +689,7 @@ impl VirtualDevice {
                 debug!("{:8} Uplink with FCnt {}", self.label, fcnt_up)
             }
             LorawanResponse::JoinRequestSending => {
-                info!("{:8} Join Request Sending", self.label);
-                if let Some(tx) = &self.device.get_radio().last_tx {
-                    let msg = format!(
-                        "join request on {} MHz {} (heard by {})",
-                        tx.freq_mhz,
-                        tx.datr,
-                        heard_by_summary(&tx.heard_by)
-                    );
-                    self.log(msg);
-                }
+                debug!("{:8} Join Request Sending", self.label)
             }
         }
         Ok(())
