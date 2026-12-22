@@ -43,6 +43,11 @@ pub enum IntermediateEvent {
     Resume,
     /// New settings that don't need a new session (interval, payload, datarate, ...)
     Configure(Box<settings::Device>),
+    /// A gateway this device uses was renamed
+    GatewayRenamed {
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +177,22 @@ fn datarate(dr: u8) -> DR {
         14 => DR::_14,
         _ => DR::_15,
     }
+}
+
+/// Update a device's references to a renamed gateway
+pub fn rename_gateway(config: &mut settings::Device, from: &str, to: &str) -> bool {
+    let mut changed = false;
+    for name in config
+        .packet_forwarder
+        .iter_mut()
+        .chain(config.extra_gateways.iter_mut())
+    {
+        if name == from {
+            *name = to.to_string();
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn heard_by_summary(heard_by: &[HeardBy]) -> String {
@@ -351,6 +372,11 @@ impl VirtualDevice {
             IntermediateEvent::Resume => self.resume(),
             IntermediateEvent::Configure(config) => {
                 self.configure(*config);
+                None
+            }
+            IntermediateEvent::GatewayRenamed { from, to } => {
+                self.device.get_radio().rename_gateway(&from, &to);
+                rename_gateway(&mut self.config, &from, &to);
                 None
             }
             IntermediateEvent::NewSession if self.paused => None,

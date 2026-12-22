@@ -3,7 +3,8 @@ use crate::gateway::GatewayHandle;
 use crate::metrics::Metrics;
 use crate::settings::{self, PacketForwarder, PayloadMode};
 use crate::virtual_device::{
-    generate_payload, mpsc, DeviceStatus, IntermediateEvent, SharedStatus, Uplink, VirtualDevice,
+    generate_payload, mpsc, rename_gateway, DeviceStatus, IntermediateEvent, SharedStatus, Uplink,
+    VirtualDevice,
 };
 use crate::{Error, Result};
 use log::{error, info};
@@ -216,6 +217,65 @@ impl Manager {
         let handle = GatewayHandle::spawn(name.clone(), config, self.instant).await?;
         inner.gateways.insert(name, handle);
         Ok(())
+    }
+
+    /// Change a gateway's name, server (host:port) and/or MAC. The gateway keeps running, and
+    /// devices that use it follow a rename. Returns the gateway's (new) name.
+    pub async fn update_gateway(
+        &self,
+        name: &str,
+        new_name: Option<String>,
+        host: Option<String>,
+        mac: Option<String>,
+    ) -> Result<String> {
+        let mut inner = self.inner.lock().await;
+        let gateway = inner
+            .gateways
+            .get(name)
+            .ok_or_else(|| Error::NotFound(format!("gateway {name}")))?;
+        let new_name = new_name.unwrap_or_else(|| name.to_string());
+        if new_name != name && inner.gateways.contains_key(&new_name) {
+            return Err(Error::AlreadyExists(format!("gateway {new_name}")));
+        }
+        let mut config = gateway.config.clone();
+        if let Some(host) = host {
+            config.host = host;
+        }
+        if let Some(mac) = mac {
+            config.mac = mac;
+        }
+        let mac = config.mac_cloned_into_buf()?;
+        if let Some((other, _)) = inner.gateways.iter().find(|(other, gw)| {
+            other.as_str() != name && gw.config.mac_cloned_into_buf().ok() == Some(mac)
+        }) {
+            return Err(Error::AlreadyExists(format!(
+                "gateway MAC {} (used by {other})",
+                config.mac
+            )));
+        }
+
+        let mut gateway = inner.gateways.remove(name).expect("checked above");
+        if let Err(e) = gateway.reconfigure(new_name.clone(), config).await {
+            inner.gateways.insert(name.to_string(), gateway);
+            return Err(e);
+        }
+        inner.gateways.insert(new_name.clone(), gateway);
+
+        if new_name != name {
+            for (device_name, device) in inner.devices.iter_mut() {
+                if rename_gateway(&mut device.config, name, &new_name) {
+                    let event = IntermediateEvent::GatewayRenamed {
+                        from: name.to_string(),
+                        to: new_name.clone(),
+                    };
+                    if device.sender.send(event).await.is_err() {
+                        error!("device {device_name} is not running");
+                    }
+                }
+            }
+            info!("Renamed gateway {name} to {new_name}");
+        }
+        Ok(new_name)
     }
 
     /// Remove a gateway. Devices whose main gateway it was are removed too (and returned);

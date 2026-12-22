@@ -62,7 +62,42 @@ pub struct GatewayHandle {
     pub uplink_tx: UplinkSender,
     pub devices: DeviceRegistry,
     pub stats: Arc<Mutex<GatewayStats>>,
+    control: mpsc::Sender<Reconnect>,
     task: JoinHandle<()>,
+}
+
+/// Point a running gateway at a new server and/or MAC, keeping its devices
+struct Reconnect {
+    label: String,
+    mac: MacAddress,
+    socket: UdpSocket,
+}
+
+/// A UDP socket "connected" to the server, so it only receives frames from the server
+async fn connect(host: &str) -> Result<UdpSocket> {
+    let invalid =
+        |e: std::io::Error| Error::InvalidSetting(format!("unable to use host {host:?}: {e}"));
+    // prefer IPv4: packet forwarder servers usually listen there, and "localhost" often
+    // resolves to ::1 first
+    let addrs: Vec<_> = tokio::net::lookup_host(host)
+        .await
+        .map_err(invalid)?
+        .collect();
+    let addr = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| Error::InvalidSetting(format!("host {host:?} has no addresses")))?;
+    // bind a socket of the same family (IPv4 or IPv6) as the server
+    let local: std::net::SocketAddr = if addr.is_ipv6() {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(local).await?;
+    socket.connect(addr).await.map_err(invalid)?;
+    Ok(socket)
 }
 
 impl Drop for GatewayHandle {
@@ -74,11 +109,7 @@ impl Drop for GatewayHandle {
 impl GatewayHandle {
     pub async fn spawn(label: String, config: PacketForwarder, instant: Instant) -> Result<Self> {
         let mac = MacAddress::from(config.mac_cloned_into_buf()?);
-        let socket = UdpSocket::bind(("0.0.0.0", 0)).await?;
-        // "connecting" filters for only frames from the server
-        socket.connect(&config.host).await.map_err(|e| {
-            Error::InvalidSetting(format!("unable to use host {:?}: {e}", config.host))
-        })?;
+        let socket = connect(&config.host).await?;
         info!(
             "Gateway {label} ({mac}) connecting to {} from {}",
             config.host,
@@ -98,14 +129,34 @@ impl GatewayHandle {
             buf: vec![0; 4096],
             recent_uplinks: VecDeque::new(),
         };
-        let task = tokio::spawn(runtime.run(uplink_rx));
+        let (control, control_rx) = mpsc::channel(4);
+        let task = tokio::spawn(runtime.run(uplink_rx, control_rx));
         Ok(GatewayHandle {
             config,
             uplink_tx,
             devices,
             stats,
+            control,
             task,
         })
+    }
+
+    /// Change the gateway's name (for logs), server and/or MAC while it keeps running.
+    /// Nothing changes if the new host can't be used.
+    pub async fn reconfigure(&mut self, label: String, config: PacketForwarder) -> Result {
+        let mac = MacAddress::from(config.mac_cloned_into_buf()?);
+        let socket = connect(&config.host).await?;
+        info!(
+            "Gateway {label} ({mac}) now connecting to {} from {}",
+            config.host,
+            socket.local_addr()?
+        );
+        self.control
+            .send(Reconnect { label, mac, socket })
+            .await
+            .map_err(|_| Error::InvalidSetting("gateway is not running".into()))?;
+        self.config = config;
+        Ok(())
     }
 }
 
@@ -122,7 +173,11 @@ struct Runtime {
 }
 
 impl Runtime {
-    async fn run(mut self, mut uplink_rx: mpsc::Receiver<UplinkFrame>) {
+    async fn run(
+        mut self,
+        mut uplink_rx: mpsc::Receiver<UplinkFrame>,
+        mut control_rx: mpsc::Receiver<Reconnect>,
+    ) {
         let mut keepalive = time::interval(KEEPALIVE_INTERVAL);
         let mut stat = time::interval(STAT_INTERVAL);
         let mut recv_buf = vec![0u8; 4096];
@@ -153,6 +208,20 @@ impl Runtime {
                     packet.random_token = rand::random();
                     self.stats.lock().unwrap().uplinks += 1;
                     self.send(Up::PushData(packet)).await;
+                }
+                Some(Reconnect { label, mac, socket }) = control_rx.recv() => {
+                    self.label = label;
+                    self.mac = mac;
+                    self.socket = socket;
+                    {
+                        let mut stats = self.stats.lock().unwrap();
+                        stats.last_ack = None;
+                        stats.last_error = None;
+                    }
+                    was_connected = false;
+                    // say hello to the (new) server straight away
+                    keepalive.reset_immediately();
+                    stat.reset_immediately();
                 }
                 res = self.socket.recv(&mut recv_buf) => match res {
                     Ok(n) => {

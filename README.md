@@ -176,7 +176,9 @@ a device uses it.
 
 A web UI is served on [http://127.0.0.1:8180](http://127.0.0.1:8180) by default. From it you can:
 
-* add and remove virtual gateways (packet forwarders) and see whether their network server is answering
+* add, edit and remove virtual gateways (packet forwarders) and see whether their network server is answering.
+  Editing a gateway's name, server address, port or MAC takes effect straight away without restarting it, and
+  devices using it follow a rename
 * add devices with a frequency plan, datarate, payload and interval (credentials are generated if left blank:
   copy them into your network server), and remove them
 * pause and resume devices, and edit a paused device's settings. Interval, payload, FPort, datarate and
@@ -209,6 +211,7 @@ The UI is built on a small JSON API (requests with a body must use `Content-Type
 | `GET` | `/api/state` | |
 | `GET` | `/api/config.toml` | |
 | `POST` | `/api/gateways` | `{"name": "gw2", "host": "127.0.0.1:1700", "mac": "optional 16 hex chars"}` |
+| `PUT` | `/api/gateways/{name}` | `{"name": "tower-2", "host": "10.0.0.5:1700", "mac": "..."}` (all optional): rename, move to another server or change MAC while running |
 | `DELETE` | `/api/gateways/{name}` | also removes the devices whose main gateway it is |
 | `POST` | `/api/devices` | `{"name": "sensor1", "gateways": ["gw2", "gw3"], "max_gateways": 1, "freq_plan": "AU915_1", "dev_eui": "...", "app_eui": "...", "app_key": "...", "payload": "lpp", "fport": 2, "confirmed": false, "confirmed_every": 10, "secs_between_transmits": 60, "datarate": 2, "paused": false}` (all but `name` optional; the first gateway is the main one) |
 | `PUT` | `/api/devices/{name}` | same fields as adding, except `name` and `paused`; only for paused devices. Fields left out are unchanged, `null` clears `datarate`, `fport`, `confirmed_every` or `max_gateways`. Returns `{"restarted": true}` if the device will rejoin |

@@ -122,7 +122,8 @@
       <div class="title">Add gateway (Semtech UDP packet forwarder)</div>
       <div class="fields">
         <label>Name<input name="name" required placeholder="gw1" pattern="[A-Za-z0-9_\-]{1,32}"></label>
-        <label>Network server host:port<input name="host" required placeholder="127.0.0.1:1700"></label>
+        <label>Server address<input name="address" required placeholder="127.0.0.1"></label>
+        <label>UDP port<input name="port" class="num" type="number" min="1" max="65535" required value="1700"></label>
         <label>Gateway EUI / MAC (blank = random)<input name="mac" class="mono" placeholder="0807060504030201" pattern="[0-9A-Fa-f]{16}"></label>
         <button class="primary">Add gateway</button>
       </div>
@@ -156,6 +157,21 @@
       <button value="cancel" formnovalidate>Cancel</button>
       <button value="send" class="primary">Queue uplink</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="gateway-dialog">
+  <form id="gateway-form">
+    <h3>Edit gateway <span id="gateway-edit-name"></span></h3>
+    <label>Name<input name="name" required pattern="[A-Za-z0-9_\-]{1,32}"></label>
+    <div class="row">
+      <label>Server address<input name="address" required placeholder="127.0.0.1"></label>
+      <label style="flex:0 0 11ch">UDP port<input name="port" type="number" min="1" max="65535" required></label>
+    </div>
+    <label>Gateway EUI / MAC<span class="with-btn"><input name="mac" class="mono" required pattern="[0-9A-Fa-f]{16}" style="flex:1"><button type="button" class="icon" data-gen="mac:8" title="Generate random" aria-label="Generate random MAC"><span data-icon="shuffle"></span></button></span></label>
+    <div class="hint">The gateway keeps running and reconnects straight away. Devices using it follow a rename. Register a new MAC on your network server.</div>
+    <div class="form-error" data-role="error" hidden></div>
+    <div class="buttons"><button type="button" data-close>Cancel</button><button class="primary">Save</button></div>
   </form>
 </dialog>
 
@@ -258,7 +274,10 @@ function renderGateways() {
       <td><b>${esc(g.name)}</b></td><td>${status}</td><td class="mono">${esc(g.mac)}</td>
       <td class="mono">${esc(g.host)}</td><td>${g.devices}</td><td>${g.uplinks}</td><td>${g.downlinks}</td>
       <td>${g.downlinks_late || ""}</td>
-      <td class="actions">${iconButton("remove-gw", g.name, "trash", "Remove gateway", { danger: true })}</td></tr>`;
+      <td class="actions"><span class="icons">
+        ${iconButton("edit-gw", g.name, "edit", "Edit gateway")}
+        ${iconButton("remove-gw", g.name, "trash", "Remove gateway", { danger: true })}
+      </span></td></tr>`;
   }).join("");
 }
 
@@ -470,13 +489,58 @@ async function act(fn, success) {
 
 const randomHex = (bytes) => Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
 
+// "host:port" <-> address and port ("[::1]:1700" works too)
+const joinHost = (address, port) => {
+  address = address.trim();
+  return `${address.includes(":") && !address.startsWith("[") ? `[${address}]` : address}:${port}`;
+};
+function splitHost(host) {
+  const i = host.lastIndexOf(":");
+  return i < 0 ? [host, ""] : [host.slice(0, i).replace(/^\[(.*)\]$/, "$1"), host.slice(i + 1)];
+}
+
 $("#add-gateway").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const f = new FormData(ev.target);
   act(async () => {
-    await api("POST", "/api/gateways", { name: f.get("name"), host: f.get("host"), mac: f.get("mac") });
+    await api("POST", "/api/gateways", { name: f.get("name"), host: joinHost(f.get("address"), f.get("port")), mac: f.get("mac") });
     ev.target.reset();
   }, `Gateway ${f.get("name")} added`);
+});
+
+function openGatewayEdit(name) {
+  const g = state.gateways.find((x) => x.name === name);
+  if (!g) return;
+  const form = $("#gateway-form"), [address, port] = splitHost(g.host);
+  form.dataset.gateway = name;
+  $("#gateway-edit-name").textContent = name;
+  form.elements.name.value = g.name;
+  form.elements.address.value = address;
+  form.elements.port.value = port;
+  form.elements.mac.value = g.mac;
+  $('[data-role="error"]', form).hidden = true;
+  $("#gateway-dialog").showModal();
+}
+
+$("#gateway-form").addEventListener("click", (ev) => {
+  if (ev.target.closest("[data-close]")) $("#gateway-dialog").close();
+  const gen = ev.target.closest("[data-gen]");
+  if (gen) ev.target.closest("form").elements.mac.value = randomHex(8);
+});
+$("#gateway-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const form = ev.target, name = form.dataset.gateway, el = form.elements;
+  const error = $('[data-role="error"]', form);
+  api("PUT", `/api/gateways/${encodeURIComponent(name)}`, {
+    name: el.name.value, host: joinHost(el.address.value, el.port.value), mac: el.mac.value,
+  }).then((res) => {
+    $("#gateway-dialog").close();
+    toast(res.name !== name ? `Gateway ${name} renamed to ${res.name}` : `Gateway ${name} saved`);
+    refresh();
+  }, (e) => {
+    error.textContent = e.message;
+    error.hidden = false;
+  });
 });
 
 $("#add-device").addEventListener("submit", (ev) => {
@@ -494,7 +558,7 @@ $("#gateways").addEventListener("click", (ev) => {
   const btn = ev.target.closest("button[data-act]");
   if (!btn) return;
   const name = btn.dataset.name;
-  const g = state.gateways.find((x) => x.name === name);
+  if (btn.dataset.act === "edit-gw") return openGatewayEdit(name);
   const own = state.devices.filter((d) => d.gateway === name).length;
   if (!confirm(`Remove gateway ${name}?${own ? `\n${own} device(s) using it as their main gateway will be removed too.` : ""}`)) return;
   act(() => api("DELETE", `/api/gateways/${encodeURIComponent(name)}`), `Gateway ${name} removed`);

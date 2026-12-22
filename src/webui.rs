@@ -43,6 +43,17 @@ struct AddGateway {
     mac: Option<String>,
 }
 
+/// Changes to a gateway; fields that are left out keep their current value
+#[derive(Deserialize)]
+struct EditGateway {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    mac: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct AddDevice {
     name: String,
@@ -272,6 +283,13 @@ async fn route(manager: Arc<Manager>, req: Request<Body>) -> Response<Body> {
             Ok(gw) => add_gateway(&manager, gw).await,
             Err(e) => Err(e),
         },
+        (&Method::PUT, ["api", "gateways", name]) => {
+            let name = name.to_string();
+            match body::<EditGateway>(req).await {
+                Ok(edit) => edit_gateway(&manager, &name, edit).await,
+                Err(e) => Err(e),
+            }
+        }
         (&Method::DELETE, ["api", "gateways", name]) => manager
             .remove_gateway(name)
             .await
@@ -355,6 +373,17 @@ async fn add_gateway(manager: &Manager, gw: AddGateway) -> Result<Response<Body>
         .add_gateway(name.clone(), PacketForwarder { mac, host })
         .await?;
     json(&serde_json::json!({ "name": name }))
+}
+
+async fn edit_gateway(manager: &Manager, name: &str, edit: EditGateway) -> Result<Response<Body>> {
+    let new_name = match non_empty(edit.name) {
+        Some(n) => Some(validate_name("gateway", &n)?),
+        None => None,
+    };
+    let new_name = manager
+        .update_gateway(name, new_name, non_empty(edit.host), non_empty(edit.mac))
+        .await?;
+    json(&serde_json::json!({ "name": new_name }))
 }
 
 /// Parse a JSON body. Requiring the JSON content type means browsers will not send these

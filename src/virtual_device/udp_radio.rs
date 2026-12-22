@@ -113,6 +113,15 @@ impl UdpRadio {
         });
     }
 
+    /// A gateway this device uses was renamed
+    pub fn rename_gateway(&mut self, from: &str, to: &str) {
+        for (name, _) in &mut self.gateways {
+            if name == from {
+                *name = to.to_string();
+            }
+        }
+    }
+
     pub fn most_recent_timeout(&mut self, timeout_id: usize) -> bool {
         self.timeout_id == timeout_id
     }
